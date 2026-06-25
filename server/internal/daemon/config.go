@@ -110,11 +110,21 @@ func LoadConfig(overrides Overrides) (Config, error) {
 			Model: strings.TrimSpace(os.Getenv("MULTICA_CODEX_MODEL")),
 		}
 	}
-	opencodePath := envOrDefault("MULTICA_OPENCODE_PATH", "opencode")
-	if _, err := exec.LookPath(opencodePath); err == nil {
+	// OpenCode: server mode takes priority when MULTICA_OPENCODE_SERVER_URL is set.
+	// Otherwise fall back to process mode (local CLI).
+	if opencodeServerURL := strings.TrimSpace(os.Getenv("MULTICA_OPENCODE_SERVER_URL")); opencodeServerURL != "" {
 		agents["opencode"] = AgentEntry{
-			Path:  opencodePath,
-			Model: strings.TrimSpace(os.Getenv("MULTICA_OPENCODE_MODEL")),
+			Mode:      "server",
+			ServerURL: opencodeServerURL,
+			Model:     strings.TrimSpace(os.Getenv("MULTICA_OPENCODE_MODEL")),
+		}
+	} else {
+		opencodePath := envOrDefault("MULTICA_OPENCODE_PATH", "opencode")
+		if _, err := exec.LookPath(opencodePath); err == nil {
+			agents["opencode"] = AgentEntry{
+				Path:  opencodePath,
+				Model: strings.TrimSpace(os.Getenv("MULTICA_OPENCODE_MODEL")),
+			}
 		}
 	}
 	// Cursor renamed its CLI binary from `agent` to `cursor-agent`; probe the

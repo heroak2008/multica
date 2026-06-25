@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -329,6 +330,29 @@ func (d *Daemon) providerToRuntimeMap() map[string]string {
 func (d *Daemon) detectLocalRuntimes(ctx context.Context) []map[string]string {
 	var runtimes []map[string]string
 	for name, entry := range d.cfg.Agents {
+		if entry.Mode == "server" {
+			d.logger.Info("detecting server runtime", "name", name, "url", entry.ServerURL)
+			healthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			version, err := probeServerVersion(healthCtx, entry.ServerURL)
+			cancel()
+			status := "online"
+			if err != nil {
+				d.logger.Warn("server runtime not reachable", "name", name, "url", entry.ServerURL, "error", err)
+				status = "offline"
+			}
+			displayName := strings.ToUpper(name[:1]) + name[1:]
+			if d.cfg.DeviceName != "" {
+				displayName = fmt.Sprintf("%s (%s)", displayName, d.cfg.DeviceName)
+			}
+			runtimes = append(runtimes, map[string]string{
+				"name":        displayName,
+				"type":        name,
+				"version":     version,
+				"status":      status,
+				"auth_status": "unknown",
+			})
+			continue
+		}
 		version, err := agent.DetectVersion(ctx, entry.Path)
 		if err != nil {
 			d.logger.Warn("skip registering runtime", "name", name, "error", err)
@@ -353,6 +377,28 @@ func (d *Daemon) detectLocalRuntimes(ctx context.Context) []map[string]string {
 		d.logger.Info("detected provider auth", "provider", name, "auth_status", authStatus)
 	}
 	return runtimes
+}
+
+// probeServerVersion checks whether an agent server is reachable and returns
+// its version string. It sends a GET to <serverURL>/health with a short timeout.
+func probeServerVersion(ctx context.Context, serverURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/health", nil)
+	if err != nil {
+		return "server", fmt.Errorf("build health request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "server", fmt.Errorf("health check: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return "server", fmt.Errorf("health check returned %d", resp.StatusCode)
+	}
+	// Try to extract a version header if the server provides one.
+	if v := resp.Header.Get("X-Version"); v != "" {
+		return v, nil
+	}
+	return "server", nil
 }
 
 // doRegister sends a registration request to the server. runtimes may be nil
@@ -612,6 +658,10 @@ func (d *Daemon) heartbeatLoop(ctx context.Context) {
 			if refreshAuth {
 				authStatuses = make(map[string]string)
 				for name, entry := range d.cfg.Agents {
+					if entry.Mode == "server" {
+						authStatuses[name] = "unknown"
+						continue
+					}
 					authStatuses[name] = agent.CheckAuth(ctx, name, entry.Path)
 				}
 			}
@@ -676,6 +726,16 @@ func (d *Daemon) handleModelList(ctx context.Context, pending PendingModelList) 
 		d.reportModelListResult(ctx, pending, map[string]any{
 			"status": "failed",
 			"error":  fmt.Sprintf("provider %s is not available on this daemon", pending.Provider),
+		})
+		return
+	}
+
+	// Server-mode runtimes don't have a local CLI to query for models.
+	if entry.Mode == "server" {
+		d.reportModelListResult(ctx, pending, map[string]any{
+			"status":    "completed",
+			"models":    []any{},
+			"supported": false,
 		})
 		return
 	}
@@ -752,6 +812,8 @@ func (d *Daemon) handlePing(ctx context.Context, rt Runtime, pingID string) {
 	backend, err := agent.New(rt.Provider, agent.Config{
 		ExecutablePath: entry.Path,
 		Logger:         d.logger,
+		Mode:           agent.BackendMode(entry.Mode),
+		ServerURL:      entry.ServerURL,
 	})
 	if err != nil {
 		d.client.ReportPingResult(ctx, rt.ID, pingID, map[string]any{
@@ -1378,6 +1440,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		ExecutablePath: entry.Path,
 		Env:            agentEnv,
 		Logger:         d.logger,
+		Mode:           agent.BackendMode(entry.Mode),
+		ServerURL:      entry.ServerURL,
 	})
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("create agent backend: %w", err)
@@ -1406,7 +1470,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 	// log a warning and drop the level rather than failing the task, so a
 	// stale persisted value never blocks execution. Discovery errors fail
 	// open: if we can't list models, we pass the level through unchanged.
-	if thinkingLevel != "" {
+	if thinkingLevel != "" && entry.Mode != "server" {
 		if valid, err := agent.ValidateThinkingLevel(ctx, provider, entry.Path, model, thinkingLevel); err == nil && !valid {
 			taskLog.Warn("thinking level not supported by model; dropping",
 				"provider", provider, "model", model, "thinking_level", thinkingLevel)

@@ -108,18 +108,39 @@ type Result struct {
 	Usage      map[string]TokenUsage // keyed by model name
 }
 
+// BackendMode selects between spawning a child process or connecting to an
+// already-running agent server.
+type BackendMode string
+
+const (
+	ModeProcess BackendMode = "process" // spawn a child CLI process per task (default)
+	ModeServer  BackendMode = "server"  // connect to an already-running agent server via HTTP
+)
+
 // Config configures a Backend instance.
 type Config struct {
-	ExecutablePath string            // path to CLI binary (claude, codex, opencode, or cursor-agent)
+	ExecutablePath string            // path to CLI binary (process mode)
 	Env            map[string]string // extra environment variables
 	Logger         *slog.Logger
+	Mode           BackendMode // process or server; empty/zero value = process
+	ServerURL      string      // server endpoint URL (server mode, e.g. http://127.0.0.1:4096)
 }
 
 // New creates a Backend for the given agent type.
 // Supported types: "claude", "codex", "opencode", "cursor".
+// When cfg.Mode is "server", only opencode is supported in this release.
 func New(agentType string, cfg Config) (Backend, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+
+	if cfg.Mode == ModeServer {
+		switch agentType {
+		case "opencode":
+			return newOpenCodeServerBackend(cfg)
+		default:
+			return nil, fmt.Errorf("server mode not supported for agent type %q (only opencode)", agentType)
+		}
 	}
 
 	switch agentType {

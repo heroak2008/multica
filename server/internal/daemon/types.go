@@ -1,9 +1,11 @@
 package daemon
 
-// AgentEntry describes a single available agent CLI.
+// AgentEntry describes a single available agent runtime (local CLI or remote server).
 type AgentEntry struct {
-	Path  string // path to CLI binary
-	Model string // model override (optional)
+	Path      string // path to CLI binary (process mode)
+	Model     string // model override (optional)
+	Mode      string // "process" (default) or "server"
+	ServerURL string // server endpoint URL (server mode, e.g. http://127.0.0.1:4096)
 }
 
 // Runtime represents a registered daemon runtime.
