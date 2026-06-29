@@ -34,7 +34,7 @@ func main() {
 
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
+		dbURL = "postgres://gaussdb:multica@localhost:5432/multica?sslmode=disable"
 	}
 
 	// Connect to database
@@ -89,6 +89,11 @@ func main() {
 	// Start issue dispatch scheduler for dispatch_after-deferred assignments.
 	go runIssueDispatchScheduler(schedCtx, queries, taskSvc)
 
+	// Start server executor for agents with remote_server_url.
+	execCtx, execCancel := context.WithCancel(context.Background())
+	serverExec := service.NewServerExecutor(queries, taskSvc, bus, slog.Default())
+	go serverExec.Run(execCtx)
+
 	// Graceful shutdown
 	go func() {
 		slog.Info("server starting", "port", port)
@@ -105,6 +110,7 @@ func main() {
 	slog.Info("shutting down server")
 	sweepCancel()
 	schedCancel()
+	execCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

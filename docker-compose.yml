@@ -2,15 +2,19 @@ name: multica
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: opengauss/opengauss:7.0.0
     environment:
-      POSTGRES_DB: multica
-      POSTGRES_USER: ${POSTGRES_USER:-multica}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-multica}
+      GS_PASSWORD: ${DB_PASSWORD:-multica}
+      GS_DBNAME: ${DB_NAME:-multica}
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/opengauss/data
+    healthcheck:
+      test: ["CMD-SHELL", "gs_isready -U gaussdb -d ${DB_NAME:-multica}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   pgdata:

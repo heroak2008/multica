@@ -26,7 +26,7 @@ export function pickBestProvider(
 }
 
 export function hasCompleteAgentDispatchDefaults(agent: Agent): boolean {
-  return !!agent.default_provider && !!agent.default_daemon_id;
+  return agent.run_mode === 'server' || (!!agent.default_provider && !!agent.default_daemon_id);
 }
 
 export function getAgentDispatchDefaults(

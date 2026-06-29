@@ -2,15 +2,14 @@ name: multica-dev
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: opengauss/opengauss:7.0.0
     environment:
-      POSTGRES_DB: multica_dev
-      POSTGRES_USER: multica
-      POSTGRES_PASSWORD: multica
+      GS_PASSWORD: multica
+      GS_DBNAME: multica_dev
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/opengauss/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U multica -d multica_dev"]
+      test: ["CMD-SHELL", "gs_isready -U gaussdb -d multica_dev"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -20,7 +19,7 @@ services:
     working_dir: /app/server
     command: ["go", "run", "./cmd/migrate", "up"]
     environment:
-      DATABASE_URL: postgres://multica:multica@postgres:5432/multica_dev?sslmode=disable
+      DATABASE_URL: postgres://gaussdb:multica@postgres:5432/multica_dev?sslmode=disable
     volumes:
       - ./server:/app/server
       - go-mod-cache:/go/pkg/mod
@@ -34,7 +33,7 @@ services:
     working_dir: /app/server
     command: ["sh", "-c", "go install github.com/air-verse/air@latest && air"]
     environment:
-      DATABASE_URL: postgres://multica:multica@postgres:5432/multica_dev?sslmode=disable
+      DATABASE_URL: postgres://gaussdb:multica@postgres:5432/multica_dev?sslmode=disable
       PORT: "8080"
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
       FRONTEND_ORIGIN: http://localhost:${FRONTEND_PORT:-3000}

@@ -357,7 +357,7 @@ SELECT id FROM routine_run
 WHERE trigger_id = $1
   AND dedup_key = $2
   AND status = 'processed'
-  AND created_at > now() - make_interval(secs => @window_seconds::double precision)
+  AND created_at > now() - (@window_seconds::double precision * INTERVAL '1 second')
 LIMIT 1;
 
 -- name: CreateRoutineTriggerTokenDraft :one

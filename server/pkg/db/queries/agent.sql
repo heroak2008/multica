@@ -19,8 +19,8 @@ WHERE id = $1 AND workspace_id = $2;
 -- name: CreateAgent :one
 INSERT INTO agent (
     workspace_id, name, description, avatar_url, providers, visibility, owner_id,
-    tools, triggers, instructions, github_code_access, default_provider, default_daemon_id, max_concurrent_tasks, model_config
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, sqlc.narg(default_provider), sqlc.narg(default_daemon_id), @max_concurrent_tasks, @model_config)
+    tools, triggers, instructions, github_code_access, default_provider, default_daemon_id, max_concurrent_tasks, model_config, run_mode, remote_server_url
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, sqlc.narg(default_provider), sqlc.narg(default_daemon_id), @max_concurrent_tasks, @model_config, @run_mode, sqlc.narg(remote_server_url))
 RETURNING *;
 
 -- name: UpdateAgent :one
@@ -39,6 +39,8 @@ UPDATE agent SET
     default_daemon_id = sqlc.narg('default_daemon_id'),
     max_concurrent_tasks = COALESCE(sqlc.narg('max_concurrent_tasks'), max_concurrent_tasks),
     model_config = COALESCE(sqlc.narg('model_config'), model_config),
+    run_mode = COALESCE(sqlc.narg('run_mode'), run_mode),
+    remote_server_url = COALESCE(sqlc.narg('remote_server_url'), remote_server_url),
     updated_at = now()
 WHERE id = $1
 RETURNING *;
@@ -144,8 +146,8 @@ RETURNING *;
 -- (e.g. agent process hung, daemon failed to report completion).
 UPDATE agent_task_queue
 SET status = 'failed', completed_at = now(), error = 'task timed out'
-WHERE (status = 'dispatched' AND dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision))
-   OR (status = 'running' AND started_at < now() - make_interval(secs => @running_timeout_secs::double precision))
+WHERE (status = 'dispatched' AND dispatched_at < now() - (@dispatch_timeout_secs::double precision * INTERVAL '1 second'))
+   OR (status = 'running' AND started_at < now() - (@running_timeout_secs::double precision * INTERVAL '1 second'))
 RETURNING id, agent_id, issue_id;
 
 -- name: CancelAgentTask :one

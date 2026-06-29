@@ -7,7 +7,7 @@
 import pg from "pg";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? `http://localhost:${process.env.PORT ?? "8080"}`;
-const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://multica:multica@localhost:5432/multica?sslmode=disable";
+const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://gaussdb:multica@localhost:5432/multica?sslmode=disable";
 
 // Cache tokens by email to avoid repeated logins across tests.
 const tokenCache = new Map<string, { token: string; workspaceId: string }>();

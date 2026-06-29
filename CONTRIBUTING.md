@@ -15,7 +15,7 @@ It covers:
 
 Local development uses one shared PostgreSQL container and one database per checkout.
 
-- the main checkout usually uses `.env` and `POSTGRES_DB=multica`
+- the main checkout usually uses `.env` and `DB_NAME=multica`
 - each Git worktree uses its own `.env.worktree`
 - every checkout connects to the same PostgreSQL host: `localhost:5432`
 - isolation happens at the database level, not by starting a separate Docker Compose project
@@ -55,9 +55,9 @@ cp .env.example .env
 By default, `.env` points to:
 
 ```bash
-POSTGRES_DB=multica
-POSTGRES_PORT=5432
-DATABASE_URL=postgres://multica:multica@localhost:5432/multica?sslmode=disable
+DB_NAME=multica
+DB_PORT=5432
+DATABASE_URL=postgres://gaussdb:multica@localhost:5432/multica?sslmode=disable
 PORT=8080
 FRONTEND_PORT=3000
 ```
@@ -73,17 +73,17 @@ make worktree-env
 That generates values like:
 
 ```bash
-POSTGRES_DB=multica_my_feature_702
-POSTGRES_PORT=5432
+DB_NAME=multica_my_feature_702
+DB_PORT=5432
 PORT=18782
 FRONTEND_PORT=13702
-DATABASE_URL=postgres://multica:multica@localhost:5432/multica_my_feature_702?sslmode=disable
+DATABASE_URL=postgres://gaussdb:multica@localhost:5432/multica_my_feature_702?sslmode=disable
 ```
 
 Notes:
 
-- `POSTGRES_DB` is unique per worktree
-- `POSTGRES_PORT` stays fixed at `5432`
+- `DB_NAME` is unique per worktree
+- `DB_PORT` stays fixed at `5432`
 - backend and frontend ports are derived from the worktree path hash
 - `make worktree-env` refuses to overwrite an existing `.env.worktree`
 
@@ -325,7 +325,7 @@ cat .env.worktree
 
 Look for:
 
-- `POSTGRES_DB`
+- `DB_NAME`
 - `DATABASE_URL`
 - `PORT`
 - `FRONTEND_PORT`

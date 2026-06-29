@@ -135,6 +135,8 @@ function CreateAgentDialog({
   const [selectedProviders, setSelectedProviders] = useState<string[]>([SUPPORTED_PROVIDERS[0].key]);
   const [visibility, setVisibility] = useState<AgentVisibility>("private");
   const [modelConfig, setModelConfig] = useState<Record<string, AgentModelConfig>>({});
+  const [runMode, setRunMode] = useState<'daemon' | 'server' | 'disabled'>('daemon');
+  const [remoteServerURL, setRemoteServerURL] = useState("");
   const [creating, setCreating] = useState(false);
 
   const handleSubmit = async () => {
@@ -155,6 +157,8 @@ function CreateAgentDialog({
         providers: selectedProviders,
         visibility,
         model_config: effectiveModelConfig,
+        run_mode: runMode,
+        remote_server_url: runMode === 'server' ? (remoteServerURL.trim() || undefined) : undefined,
         triggers: [
           { id: generateId(), type: "on_assign", enabled: true, config: {} },
           { id: generateId(), type: "on_comment", enabled: true, config: {} },
@@ -291,6 +295,42 @@ function CreateAgentDialog({
               </button>
             </div>
           </div>
+
+          <div>
+            <Label className="text-xs text-muted-foreground">Run Mode</Label>
+            <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
+              Controls how this agent executes tasks.
+            </p>
+            <div className="mt-1.5 flex gap-2">
+              {(['daemon', 'server'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setRunMode(mode)}
+                  className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors capitalize ${
+                    runMode === mode ? "border-primary bg-primary/5" : "border-border hover:bg-muted"
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {runMode === 'server' && (
+            <div>
+              <Label className="text-xs text-muted-foreground">Remote Server URL</Label>
+              <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
+                Connect to an OpenCode server on another machine. Tasks execute on the server directly.
+              </p>
+              <Input
+                value={remoteServerURL}
+                onChange={(e) => setRemoteServerURL(e.target.value)}
+                placeholder="http://host:4096"
+                className="mt-1"
+              />
+            </div>
+          )}
         </div>
 
         <DialogFooter>
@@ -324,7 +364,7 @@ function AgentListItem({
 }) {
   const st = statusConfig[agent.status];
   const isArchived = !!agent.archived_at;
-  const hasCompleteDispatchDefaults = !!agent.default_provider && !!agent.default_daemon_id;
+  const hasCompleteDispatchDefaults = agent.run_mode === 'server' || (!!agent.default_provider && !!agent.default_daemon_id);
   const daemons = useRuntimeStore((s) => s.daemons);
   const VisibilityIcon = agent.visibility === "workspace" ? Globe : Lock;
   const codeAccess = agent.github_code_access ?? "read";
@@ -1327,6 +1367,8 @@ function SettingsTab({
   const [defaultProvider, setDefaultProvider] = useState<string | null>(agent.default_provider ?? null);
   const [defaultDaemonId, setDefaultDaemonId] = useState<string | null>(agent.default_daemon_id ?? null);
   const [maxConcurrentTasks, setMaxConcurrentTasks] = useState<string>(String(agent.max_concurrent_tasks ?? 6));
+  const [runMode, setRunMode] = useState<'daemon' | 'server' | 'disabled'>(agent.run_mode ?? 'daemon');
+  const [remoteServerURL, setRemoteServerURL] = useState<string>(agent.remote_server_url ?? "");
   const [modelConfig, setModelConfig] = useState<Record<string, AgentModelConfig>>(agent.model_config ?? {});
   const [saving, setSaving] = useState(false);
   const { upload, uploading } = useFileUpload();
@@ -1363,6 +1405,8 @@ function SettingsTab({
     defaultProvider !== (agent.default_provider ?? null) ||
     defaultDaemonId !== (agent.default_daemon_id ?? null) ||
     parsedMaxConcurrentTasks !== (agent.max_concurrent_tasks ?? 6) ||
+    remoteServerURL !== (agent.remote_server_url ?? "") ||
+    runMode !== (agent.run_mode ?? 'daemon') ||
     JSON.stringify(modelConfig) !== JSON.stringify(agent.model_config ?? {});
 
   const handleSave = async () => {
@@ -1376,7 +1420,7 @@ function SettingsTab({
     }
     setSaving(true);
     try {
-      await onSave({ name: name.trim(), description, visibility, providers, github_code_access: codeAccess as Agent["github_code_access"], default_provider: defaultProvider, default_daemon_id: defaultDaemonId, max_concurrent_tasks: parsedMaxConcurrentTasks, model_config: modelConfig });
+      await onSave({ name: name.trim(), description, visibility, providers, github_code_access: codeAccess as Agent["github_code_access"], default_provider: defaultProvider, default_daemon_id: defaultDaemonId, max_concurrent_tasks: parsedMaxConcurrentTasks, run_mode: runMode, remote_server_url: runMode === 'server' ? (remoteServerURL || null) : null, model_config: modelConfig });
       toast.success("Settings saved");
     } catch {
       toast.error("Failed to save settings");
@@ -1670,6 +1714,43 @@ function SettingsTab({
         />
       </div>
 
+      <div>
+        <Label className="text-xs text-muted-foreground">Run Mode</Label>
+        <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
+          Controls how this agent executes tasks.
+        </p>
+        <div className="mt-1.5 flex gap-2">
+          {(['daemon', 'server', 'disabled'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setRunMode(mode)}
+              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors capitalize ${
+                runMode === mode ? "border-primary bg-primary/5" : "border-border hover:bg-muted"
+              }`}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {runMode === 'server' && (
+        <div>
+          <Label className="text-xs text-muted-foreground">Remote Server URL</Label>
+          <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
+            Connect to an OpenCode server running on another machine (e.g. <code>http://192.168.1.100:4096</code>).
+            Tasks for this agent will be executed by the server directly — no daemon needed.
+          </p>
+          <Input
+            value={remoteServerURL}
+            onChange={(e) => setRemoteServerURL(e.target.value)}
+            placeholder="http://host:4096"
+            className="mt-1"
+          />
+        </div>
+      )}
+
       <Button onClick={handleSave} disabled={!dirty || saving} size="sm">
         {saving ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : <Save className="h-3.5 w-3.5 mr-1.5" />}
         Save Changes
@@ -1741,7 +1822,7 @@ function AgentDetail({
                 {agent.providers.join(", ")}
               </span>
             )}
-            {(!agent.default_provider || !agent.default_daemon_id) && (
+            {agent.run_mode !== 'server' && (!agent.default_provider || !agent.default_daemon_id) && (
               <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700">
                 Configure dispatch defaults for mentions
               </span>

@@ -94,7 +94,7 @@ WHERE daemon_ref = $1;
 UPDATE daemon
 SET status = 'offline', updated_at = now()
 WHERE status IN ('online', 'updating')
-  AND last_seen_at < now() - make_interval(secs => @stale_seconds::double precision)
+  AND last_seen_at < now() - (@stale_seconds::double precision * INTERVAL '1 second')
 RETURNING id, user_id;
 
 -- name: ArchiveDaemon :one

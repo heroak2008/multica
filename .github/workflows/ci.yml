@@ -37,20 +37,19 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: opengauss/opengauss:7.0.0
         env:
-          POSTGRES_DB: multica
-          POSTGRES_USER: multica
-          POSTGRES_PASSWORD: multica
+          GS_PASSWORD: multica
+          GS_DBNAME: multica
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U multica -d multica"
+          --health-cmd "gs_isready -U gaussdb -d multica"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
     env:
-      DATABASE_URL: postgres://multica:multica@localhost:5432/multica?sslmode=disable
+      DATABASE_URL: postgres://gaussdb:multica@localhost:5432/multica?sslmode=disable
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -93,7 +93,7 @@ services:
   db:
     image: postgres:17
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "gs_isready -U gaussdb"]
       interval: 5s
       timeout: 5s
       retries: 20

@@ -82,9 +82,9 @@ jobs:
       - name: Create env file
         run: |
           cat > .env.staging <<'ENVEOF'
-          POSTGRES_DB=multica_staging
-          POSTGRES_USER=multica_staging
-          POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+          DB_NAME=multica_staging
+          DB_USER=gaussdb_staging
+          DB_PASSWORD=${{ secrets.DB_PASSWORD }}
           JWT_SECRET=${{ secrets.JWT_SECRET }}
           FRONTEND_ORIGIN=${{ secrets.FRONTEND_ORIGIN }}
           CORS_ALLOWED_ORIGINS=${{ secrets.CORS_ALLOWED_ORIGINS }}

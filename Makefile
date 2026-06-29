@@ -17,15 +17,15 @@ ifneq ($(wildcard $(ENV_FILE)),)
 include $(ENV_FILE)
 endif
 
-POSTGRES_DB       ?= multica
-POSTGRES_USER     ?= multica
-POSTGRES_PASSWORD ?= multica
-POSTGRES_PORT     ?= 5432
+DB_NAME       ?= multica
+DB_USER       ?= gaussdb
+DB_PASSWORD   ?= multica
+DB_PORT       ?= 5432
 PORT              ?= 8080
 FRONTEND_PORT     ?= 3000
 FRONTEND_ORIGIN   ?= http://localhost:$(FRONTEND_PORT)
 MULTICA_APP_URL   ?= $(FRONTEND_ORIGIN)
-DATABASE_URL      ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable
+DATABASE_URL      ?= postgres://$(DB_USER):$(DB_PASSWORD)@localhost:$(DB_PORT)/$(DB_NAME)?sslmode=disable
 NEXT_PUBLIC_API_URL ?= http://localhost:$(PORT)
 NEXT_PUBLIC_WS_URL  ?= ws://localhost:$(PORT)/ws
 MULTICA_SERVER_URL  ?= ws://localhost:$(PORT)

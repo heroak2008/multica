@@ -14,29 +14,29 @@ set -a
 . "$ENV_FILE"
 set +a
 
-POSTGRES_DB="${POSTGRES_DB:-multica}"
-POSTGRES_USER="${POSTGRES_USER:-multica}"
-POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-multica}"
+DB_NAME="${DB_NAME:-multica}"
+DB_USER="${DB_USER:-gaussdb}"
+DB_PASSWORD="${DB_PASSWORD:-multica}"
 
-export PGPASSWORD="$POSTGRES_PASSWORD"
+export PGPASSWORD="$DB_PASSWORD"
 
-echo "==> Ensuring shared PostgreSQL container is running on localhost:5432..."
+echo "==> Ensuring shared openGauss container is running on localhost:5432..."
 docker compose up -d postgres
 
-echo "==> Waiting for PostgreSQL to be ready..."
-until docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d postgres > /dev/null 2>&1; do
+echo "==> Waiting for openGauss to be ready..."
+until docker compose exec -T postgres gs_isready -U "$DB_USER" -d postgres > /dev/null 2>&1; do
   sleep 1
 done
 
-echo "==> Ensuring database '$POSTGRES_DB' exists..."
+echo "==> Ensuring database '$DB_NAME' exists..."
 db_exists="$(docker compose exec -T postgres \
-  psql -U "$POSTGRES_USER" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname = '$POSTGRES_DB'")"
+  gsql -U "$DB_USER" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'")"
 
 if [ "$db_exists" != "1" ]; then
   docker compose exec -T postgres \
-    psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 \
-    -c "CREATE DATABASE \"$POSTGRES_DB\"" \
+    gsql -U "$DB_USER" -d postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE DATABASE \"$DB_NAME\"" \
     > /dev/null
 fi
 
-echo "✓ PostgreSQL ready. Application database: $POSTGRES_DB"
+echo "✓ openGauss ready. Application database: $DB_NAME"

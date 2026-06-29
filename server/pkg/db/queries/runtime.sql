@@ -219,7 +219,7 @@ LIMIT 1;
 UPDATE agent_runtime
 SET status = 'offline', updated_at = now()
 WHERE status IN ('online', 'updating')
-  AND last_seen_at < now() - make_interval(secs => @stale_seconds::double precision)
+  AND last_seen_at < now() - (@stale_seconds::double precision * INTERVAL '1 second')
 RETURNING id, workspace_id;
 
 -- name: FailTasksForOfflineRuntimes :many
@@ -232,3 +232,8 @@ WHERE status IN ('dispatched', 'running')
     SELECT id FROM agent_runtime WHERE status = 'offline'
   )
 RETURNING id, agent_id, issue_id;
+
+-- name: ListCloudRuntimes :many
+SELECT * FROM agent_runtime
+WHERE daemon_ref IS NULL AND status = 'online'
+ORDER BY workspace_id, provider;

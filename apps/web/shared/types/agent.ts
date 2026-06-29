@@ -123,7 +123,9 @@ export interface Agent {
   github_code_access: GitHubCodeAccess;
   default_daemon_id: string | null;
   max_concurrent_tasks: number;
+  run_mode: 'daemon' | 'server' | 'disabled';
   model_config: Record<string, AgentModelConfig>;
+  remote_server_url: string | null;
   created_at: string;
   updated_at: string;
   archived_at: string | null;
@@ -143,7 +145,9 @@ export interface CreateAgentRequest {
   github_code_access?: GitHubCodeAccess;
   default_daemon_id?: string | null;
   max_concurrent_tasks?: number;
+  run_mode?: 'daemon' | 'server' | 'disabled';
   model_config?: Record<string, AgentModelConfig>;
+  remote_server_url?: string | null;
 }
 
 export interface UpdateAgentRequest {
@@ -160,9 +164,10 @@ export interface UpdateAgentRequest {
   github_code_access?: GitHubCodeAccess;
   default_daemon_id?: string | null;
   max_concurrent_tasks?: number;
+  run_mode?: 'daemon' | 'server' | 'disabled';
   model_config?: Record<string, AgentModelConfig>;
+  remote_server_url?: string | null;
 }
-
 // Skills
 
 export interface Skill {

@@ -1,20 +1,19 @@
 name: multica-prod
 
 x-database-url: &database-url
-  DATABASE_URL: postgres://${POSTGRES_USER:-multica}:${POSTGRES_PASSWORD:-multica}@postgres:5432/${POSTGRES_DB:-multica}?sslmode=disable
+  DATABASE_URL: postgres://gaussdb:${DB_PASSWORD:-multica}@postgres:5432/${DB_NAME:-multica}?sslmode=disable
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: opengauss/opengauss:7.0.0
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-multica}
-      POSTGRES_USER: ${POSTGRES_USER:-multica}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-multica}
+      GS_PASSWORD: ${DB_PASSWORD:-multica}
+      GS_DBNAME: ${DB_NAME:-multica}
     volumes:
-      - ${PGDATA_DIR:-./data/postgres}:/var/lib/postgresql/data
+      - ${PGDATA_DIR:-./data/postgres}:/var/lib/opengauss/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-multica} -d ${POSTGRES_DB:-multica}"]
+      test: ["CMD-SHELL", "gs_isready -U gaussdb -d ${DB_NAME:-multica}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -59,15 +58,6 @@ services:
       MULTICA_GITHUB_APP_SLUG: ${MULTICA_GITHUB_APP_SLUG:-}
       MULTICA_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github-app-key.pem
       MULTICA_GITHUB_APP_WEBHOOK_SECRET: ${MULTICA_GITHUB_APP_WEBHOOK_SECRET:-}
-      # NOTE: HTTP_PROXY / HTTPS_PROXY / NO_PROXY are intentionally NOT set
-      # here. Docker daemon auto-injects them from ~/.docker/config.json on the
-      # host (see "proxies" key). Setting them in compose would override that
-      # injection — including overriding to empty when the host has a proxy
-      # configured, which broke Firebase cert verification on prod.
-      #
-      # If you need to override on a particular host, configure that host's
-      # ~/.docker/config.json instead. Make sure noProxy includes compose
-      # service names: localhost,127.0.0.1,postgres,backend,frontend,migrate
     volumes:
       - ./secrets/github-app-key.pem:/run/secrets/github-app-key.pem:ro
     depends_on:
@@ -80,9 +70,6 @@ services:
       retries: 5
 
   frontend:
-    # NEXT_PUBLIC_FIREBASE_* are baked into the client bundle at image build
-    # time (see apps/web/Dockerfile + .github/workflows/release.yml); they
-    # cannot be injected here at runtime.
     image: ghcr.io/${GHCR_REPO:-nullne/multica}/frontend:${IMAGE_TAG:-latest}
     restart: unless-stopped
     environment:
@@ -97,11 +84,6 @@ services:
     ports:
       - "${LISTEN_PORT:-80}:80"
     environment:
-      # nginx:alpine's envsubst entrypoint renders nginx.conf.template and
-      # substitutes FIREBASE_PROJECT_ID into the /__/auth/ proxy target. Same
-      # value used by the backend for Firebase token verification — defaults
-      # to a placeholder so the rendered config stays syntactically valid for
-      # deployments that don't use Firebase auth.
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-firebase}
       NGINX_ENVSUBST_FILTER_VARIABLES: FIREBASE_PROJECT_ID
     volumes:

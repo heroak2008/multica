@@ -176,6 +176,10 @@ func (s *TaskService) enqueueTaskToAgent(ctx context.Context, issue db.Issue, ag
 		slog.Debug("mention task enqueue skipped: agent is archived", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
+	if agent.RunMode == "disabled" {
+		slog.Debug("task enqueue skipped: agent is disabled", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
+		return db.AgentTaskQueue{}, fmt.Errorf("agent is disabled")
+	}
 	if len(agent.Providers) == 0 {
 		slog.Error("task enqueue failed: agent has no providers", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no providers configured")
@@ -199,6 +203,39 @@ func (s *TaskService) enqueueTaskToAgent(ctx context.Context, issue db.Issue, ag
 		)
 		providerHint = pgtype.Text{}
 	}
+
+	// For agents with a remote_server_url, ensure a cloud runtime exists
+	// for the resolved (workspace, provider) pair so FindAvailableRuntimeConstrained
+	// can find it. Cloud runtimes have daemon_ref=NULL and are claimed by the
+	// ServerExecutor instead of a daemon.
+	if agent.RunMode == "server" {
+		cloudProvider := providerHint.String
+		if cloudProvider == "" {
+			if agent.DefaultProvider.Valid {
+				cloudProvider = agent.DefaultProvider.String
+			} else if len(agent.Providers) > 0 {
+				cloudProvider = agent.Providers[0]
+			}
+		}
+		if cloudProvider != "" {
+			_, err := s.Queries.UpsertAgentRuntime(ctx, db.UpsertAgentRuntimeParams{
+				WorkspaceID: issue.WorkspaceID,
+				DaemonID:    pgtype.Text{String: "remote-server-" + cloudProvider, Valid: true},
+				DaemonRef:   pgtype.UUID{Valid: false},
+				Name:        "Remote Server (" + cloudProvider + ")",
+				RuntimeMode: "cloud",
+				Provider:    cloudProvider,
+				Status:      "online",
+				AuthStatus:  "ready",
+				DeviceInfo:  "remote server",
+				Metadata:    nil,
+			})
+			if err != nil {
+				return db.AgentTaskQueue{}, fmt.Errorf("ensure cloud runtime: %w", err)
+			}
+		}
+	}
+
 	params := db.FindAvailableRuntimeConstrainedParams{
 		WorkspaceID: issue.WorkspaceID,
 		Providers:   agent.Providers,

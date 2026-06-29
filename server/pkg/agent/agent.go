@@ -128,7 +128,7 @@ type Config struct {
 
 // New creates a Backend for the given agent type.
 // Supported types: "claude", "codex", "opencode", "cursor".
-// When cfg.Mode is "server", only opencode is supported in this release.
+// When cfg.Mode is "server", only opencode and claude are supported.
 func New(agentType string, cfg Config) (Backend, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -138,8 +138,10 @@ func New(agentType string, cfg Config) (Backend, error) {
 		switch agentType {
 		case "opencode":
 			return newOpenCodeServerBackend(cfg)
+		case "claude":
+			return newClaudeServerBackend(cfg)
 		default:
-			return nil, fmt.Errorf("server mode not supported for agent type %q (only opencode)", agentType)
+			return nil, fmt.Errorf("server mode not supported for agent type %q (supported: opencode, claude)", agentType)
 		}
 	}
 

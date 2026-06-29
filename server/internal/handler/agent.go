@@ -68,6 +68,8 @@ type AgentResponse struct {
 	DefaultDaemonID    *string                     `json:"default_daemon_id"`
 	MaxConcurrentTasks int32                       `json:"max_concurrent_tasks"`
 	ModelConfig        map[string]AgentModelConfig `json:"model_config"`
+	RunMode            string                      `json:"run_mode"`
+	RemoteServerURL    *string                     `json:"remote_server_url"`
 	CreatedAt          string                      `json:"created_at"`
 	UpdatedAt          string                      `json:"updated_at"`
 	ArchivedAt         *string                     `json:"archived_at"`
@@ -115,6 +117,8 @@ func agentToResponse(a db.Agent) AgentResponse {
 		DefaultDaemonID:    uuidToPtr(a.DefaultDaemonID),
 		MaxConcurrentTasks: a.MaxConcurrentTasks,
 		ModelConfig:        parseModelConfig(a.ModelConfig),
+		RunMode:            a.RunMode,
+		RemoteServerURL:    textToPtr(a.RemoteServerUrl),
 		CreatedAt:          timestampToString(a.CreatedAt),
 		UpdatedAt:          timestampToString(a.UpdatedAt),
 		ArchivedAt:         timestampToPtr(a.ArchivedAt),
@@ -279,6 +283,8 @@ type CreateAgentRequest struct {
 	DefaultDaemonID    *string                     `json:"default_daemon_id"`
 	MaxConcurrentTasks *int32                      `json:"max_concurrent_tasks"`
 	ModelConfig        map[string]AgentModelConfig `json:"model_config"`
+	RunMode            string                      `json:"run_mode"`
+	RemoteServerURL    *string                     `json:"remote_server_url"`
 }
 
 func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
@@ -348,6 +354,11 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		modelConfig, _ = json.Marshal(req.ModelConfig)
 	}
 
+	runMode := req.RunMode
+	if runMode == "" {
+		runMode = "daemon"
+	}
+
 	agent, err := h.Queries.CreateAgent(r.Context(), db.CreateAgentParams{
 		WorkspaceID:        parseUUID(workspaceID),
 		Name:               req.Name,
@@ -364,6 +375,8 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		DefaultDaemonID:    parseOptionalUUID(req.DefaultDaemonID),
 		MaxConcurrentTasks: maxConcurrentTasks,
 		ModelConfig:        modelConfig,
+		RunMode:            runMode,
+		RemoteServerUrl:    ptrToText(req.RemoteServerURL),
 	})
 	if err != nil {
 		slog.Warn("create agent failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID)...)
@@ -396,6 +409,8 @@ type UpdateAgentRequest struct {
 	DefaultDaemonID    *string                     `json:"default_daemon_id"`
 	MaxConcurrentTasks *int32                      `json:"max_concurrent_tasks"`
 	ModelConfig        map[string]AgentModelConfig `json:"model_config"`
+	RunMode            *string                     `json:"run_mode"`
+	RemoteServerURL    *string                     `json:"remote_server_url"`
 }
 
 // canManageAgent checks whether the current user can update or archive an agent.
@@ -525,6 +540,20 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		modelConfig, _ := json.Marshal(mc)
 		params.ModelConfig = modelConfig
+	}
+	if _, ok := rawFields["run_mode"]; ok {
+		if req.RunMode != nil && *req.RunMode != "" {
+			params.RunMode = pgtype.Text{String: *req.RunMode, Valid: true}
+		} else {
+			params.RunMode = pgtype.Text{String: "daemon", Valid: true}
+		}
+	}
+	if _, ok := rawFields["remote_server_url"]; ok {
+		if req.RemoteServerURL != nil && *req.RemoteServerURL != "" {
+			params.RemoteServerUrl = pgtype.Text{String: *req.RemoteServerURL, Valid: true}
+		} else {
+			params.RemoteServerUrl = pgtype.Text{Valid: false}
+		}
 	}
 
 	agent, err = h.Queries.UpdateAgent(r.Context(), params)
