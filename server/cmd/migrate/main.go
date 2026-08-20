@@ -194,6 +194,9 @@ var concurrentIndexCleanups = map[string]string{
 	"333_issue_status_pkey_index":                               "issue_status_pkey_uidx",
 	"335_issue_status_workspace_key_index":                      "idx_issue_status_workspace_key",
 	"336_issue_status_workspace_name_index":                     "idx_issue_status_workspace_name_active",
+	"344_runtime_pool_lookup_index":                             "idx_agent_runtime_pool_status",
+	"345_task_pool_queue_index":                                 "idx_agent_task_queue_pool_queued",
+	"348_task_lease_expiry_index":                               "idx_agent_task_queue_lease_expiry",
 }
 
 // concurrentDownIndexCleanups covers every migration whose down direction
