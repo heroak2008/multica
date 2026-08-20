@@ -33,6 +33,26 @@ type ClientIdentity struct {
 	// Capabilities is the raw X-Client-Capabilities header captured at connect,
 	// so RPC handlers can honor the same capability gating as the HTTP path.
 	Capabilities string
+	// RuntimePools (W8) maps each entry of RuntimeIDs to the pool recorded on
+	// its agent_runtime row at connect time. It powers pool-targeted task
+	// wakeups; connections without it (legacy tests, user-scoped sockets)
+	// simply never match a pool wakeup and fall back to the workspace fanout.
+	RuntimePools map[string]string
+}
+
+// HasClientCapability reports whether the connection advertised capability in
+// its X-Client-Capabilities header at connect time.
+func (i ClientIdentity) HasClientCapability(capability string) bool {
+	capability = strings.TrimSpace(capability)
+	if capability == "" {
+		return false
+	}
+	for _, part := range strings.Split(i.Capabilities, ",") {
+		if strings.TrimSpace(part) == capability {
+			return true
+		}
+	}
+	return false
 }
 
 // AuthorizedWorkspaceIDs returns the connection's workspace scope in stable
@@ -91,6 +111,10 @@ type client struct {
 	send     chan []byte
 	identity ClientIdentity
 	runtimes map[string]struct{}
+	// pools (W8) mirrors identity.RuntimePools (runtime ID → pool) for the
+	// pool-targeted wakeup index. Entries with an empty pool are skipped so
+	// the index only holds usable keys.
+	pools map[string]string
 
 	// ctx is cancelled when the connection tears down, so async RPC handlers
 	// stop instead of running against a dead socket. cancel is invoked from
@@ -156,10 +180,13 @@ func (c *client) markSeen(eventID string) bool {
 }
 
 // HeartbeatHandler processes a daemon:heartbeat frame. It must verify that
-// runtimeID is one of identity.RuntimeIDs (the connection's authenticated
-// scope) and return the ack payload to send back. Returning an error skips
-// the ack and is logged at debug level.
-type HeartbeatHandler func(ctx context.Context, identity ClientIdentity, runtimeID string, supportsBatchImport bool) (*protocol.DaemonHeartbeatAckPayload, error)
+// payload.RuntimeID is one of identity.RuntimeIDs (the connection's
+// authenticated scope) and return the ack payload to send back. Returning an
+// error skips the ack and is logged at debug level. The full payload is
+// passed through (rather than individual fields) so optional extensions like
+// the W2 pool/labels/capabilities triple reach the handler without further
+// signature churn; old daemons simply leave them zero.
+type HeartbeatHandler func(ctx context.Context, identity ClientIdentity, payload protocol.DaemonHeartbeatRequestPayload) (*protocol.DaemonHeartbeatAckPayload, error)
 
 // RPCHandler processes a generic daemon:rpc_request (MUL-4257). It dispatches
 // on method (e.g. "tasks.claim"), scoping work to identity (DaemonID +
@@ -191,6 +218,11 @@ type Hub struct {
 	byRuntime   map[string]map[*client]bool
 	byWorkspace map[string]map[*client]bool
 	byUser      map[string]map[*client]bool
+	// byPool (W8) indexes connections by each pool their runtimes live in.
+	// Pool wakeups walk it instead of the runtime index because a pool task has
+	// no runtime binding; the workspace + capability filter still applies on
+	// top (see notifyPoolTaskFrame).
+	byPool map[string]map[*client]bool
 
 	hbMu        sync.RWMutex
 	onHeartbeat HeartbeatHandler
@@ -216,6 +248,7 @@ func NewHub() *Hub {
 		byRuntime:   make(map[string]map[*client]bool),
 		byWorkspace: make(map[string]map[*client]bool),
 		byUser:      make(map[string]map[*client]bool),
+		byPool:      make(map[string]map[*client]bool),
 	}
 }
 
@@ -296,12 +329,19 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, identity C
 			runtimes[runtimeID] = struct{}{}
 		}
 	}
+	pools := make(map[string]string, len(identity.RuntimePools))
+	for runtimeID, pool := range identity.RuntimePools {
+		if pool = strings.TrimSpace(pool); pool != "" {
+			pools[runtimeID] = pool
+		}
+	}
 	c := &client{
 		hub:      h,
 		conn:     conn,
 		send:     make(chan []byte, 16),
 		identity: identity,
 		runtimes: runtimes,
+		pools:    pools,
 		rpcSem:   make(chan struct{}, maxInFlightRPCPerClient),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -312,8 +352,27 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, identity C
 }
 
 // NotifyTaskAvailable sends a best-effort wakeup to daemons watching runtimeID.
+// The runtime-scoped legacy path: unchanged behavior for statically bound tasks.
 func (h *Hub) NotifyTaskAvailable(runtimeID, taskID string) {
 	h.notifyTaskAvailable(runtimeID, taskID, "")
+}
+
+// NotifyPoolTaskAvailable (W8) sends a best-effort wakeup for a POOL task —
+// one that carries agent_task_queue.pool and no runtime binding, so there is no
+// runtime index to walk. Delivery is targeted instead: only connections that
+// (a) are authorized for workspaceID, (b) have at least one runtime in pool,
+// and (c) negotiated pool-sched-v1 (only such daemons can claim pool tasks, so
+// waking any other connection is wasted work) receive the frame.
+//
+// Fallback: when no connection matches — the pool's daemons are offline, or
+// they connected before the hub learned their pools — the frame fans out to
+// every connection in workspaceID. A missed wakeup only costs latency (claim
+// polling is the correctness path), but a pool task waiting for a wakeup that
+// never comes would idle until the next poll for no reason, while the extra
+// cost of the broadcast is a handful of daemons doing one claim that returns
+// empty. Broadcast therefore wins on expected latency at negligible cost.
+func (h *Hub) NotifyPoolTaskAvailable(workspaceID, pool, taskID string) {
+	h.notifyPoolTaskAvailable(workspaceID, pool, taskID, "")
 }
 
 // NotifyRuntimeProfilesChanged asks connected daemons in workspaceID to pull
@@ -345,6 +404,26 @@ func (h *Hub) notifyTaskAvailable(runtimeID, taskID, eventID string) {
 		return
 	}
 	delivered, deduped := h.notifyFrame(runtimeID, data, eventID)
+	if delivered {
+		M.WakeupDeliveredHit.Add(1)
+	} else if !deduped {
+		M.WakeupDeliveredMiss.Add(1)
+	}
+}
+
+// notifyPoolTaskAvailable is the W8 pool-task twin of notifyTaskAvailable: the
+// wakeup carries a pool (and no runtime), and delivery walks the pool index
+// instead of the runtime index, filtered by workspace scope and the
+// pool-sched-v1 capability. See NotifyPoolTaskAvailable for the fallback rule.
+func (h *Hub) notifyPoolTaskAvailable(workspaceID, pool, taskID, eventID string) {
+	if h == nil || pool == "" {
+		return
+	}
+	data, err := poolTaskAvailableFrame(workspaceID, pool, taskID)
+	if err != nil {
+		return
+	}
+	delivered, deduped := h.notifyPoolFrame(workspaceID, pool, data, eventID)
 	if delivered {
 		M.WakeupDeliveredHit.Add(1)
 	} else if !deduped {
@@ -404,8 +483,25 @@ func (h *Hub) DeliverDaemonRuntime(scopeID string, frame []byte, eventID string)
 	switch msg.Type {
 	case protocol.EventDaemonTaskAvailable:
 		var payload protocol.TaskAvailablePayload
-		if err := json.Unmarshal(msg.Payload, &payload); err != nil || payload.RuntimeID == "" {
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
 			slog.Debug("daemon websocket relay: invalid task_available payload", "error", err, "scope_id", scopeID, "event_id", eventID)
+			M.WakeupDeliveredMiss.Add(1)
+			return
+		}
+		// W8: a frame carrying a pool is a pool-task wakeup with no runtime
+		// binding — re-target it through the pool index (workspace guard +
+		// capability filter + workspace fallback) instead of the runtime one.
+		if payload.Pool != "" {
+			delivered, deduped := h.notifyPoolFrame(payload.WorkspaceID, payload.Pool, frame, eventID)
+			if delivered {
+				M.WakeupDeliveredHit.Add(1)
+			} else if !deduped {
+				M.WakeupDeliveredMiss.Add(1)
+			}
+			return
+		}
+		if payload.RuntimeID == "" {
+			slog.Debug("daemon websocket relay: task_available payload has neither runtime nor pool", "scope_id", scopeID, "event_id", eventID)
 			M.WakeupDeliveredMiss.Add(1)
 			return
 		}
@@ -482,6 +578,81 @@ func (h *Hub) notifyFrame(runtimeID string, data []byte, eventID string) (delive
 	return delivered, deduped
 }
 
+// notifyPoolFrame delivers a pool-targeted wakeup (W8). Targeting is
+// pool-membership AND workspace scope AND the pool-sched-v1 capability; when
+// that intersection is empty it degrades to the workspace fanout so the hint
+// still reaches a daemon that could claim the task (see NotifyPoolTaskAvailable
+// for the trade-off). Slow connections are evicted exactly like notifyFrame.
+func (h *Hub) notifyPoolFrame(workspaceID, pool string, data []byte, eventID string) (delivered bool, deduped bool) {
+	h.mu.RLock()
+	candidates := h.byPool[pool]
+	targets := make([]*client, 0, len(candidates))
+	for c := range candidates {
+		// Workspace scope: pool names are not unique per workspace ('default'
+		// is every deployment's implicit pool), so a pool alone must never
+		// leak a wakeup across tenants — same guard ListQueuedPoolTasks puts
+		// on the claim side.
+		if workspaceID != "" && !c.identity.AllowsWorkspace(workspaceID) {
+			continue
+		}
+		// Capability: only a pool-sched-v1 daemon can claim pool tasks; waking
+		// an older daemon would only produce an empty claim.
+		if !c.identity.HasClientCapability(protocol.DaemonCapabilityPoolSchedV1) {
+			continue
+		}
+		targets = append(targets, c)
+	}
+	var fallback []*client
+	if len(targets) == 0 && workspaceID != "" {
+		fallback = collectClients(h.byWorkspace[workspaceID])
+	}
+	slow := make([]*client, 0)
+	for _, c := range targets {
+		if !c.markSeen(eventID) {
+			deduped = true
+			continue
+		}
+		select {
+		case c.send <- data:
+			delivered = true
+		default:
+			slow = append(slow, c)
+		}
+	}
+	// Broadcast fallback: the pool index held no eligible connection (pool
+	// daemons offline, or connected before their pool was learned).
+	for _, c := range fallback {
+		if !c.markSeen(eventID) {
+			deduped = true
+			continue
+		}
+		select {
+		case c.send <- data:
+			delivered = true
+		default:
+			slow = append(slow, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range slow {
+		h.unregister(c)
+		c.conn.Close()
+	}
+	if len(slow) > 0 {
+		M.SlowEvictionsTotal.Add(int64(len(slow)))
+	}
+	return delivered, deduped
+}
+
+func collectClients(set map[*client]bool) []*client {
+	out := make([]*client, 0, len(set))
+	for c := range set {
+		out = append(out, c)
+	}
+	return out
+}
+
 func (h *Hub) notifyWorkspaceFrame(workspaceID string, data []byte, eventID string) (delivered bool, deduped bool) {
 	h.mu.RLock()
 	clients := h.byWorkspace[workspaceID]
@@ -544,6 +715,23 @@ func taskAvailableFrame(runtimeID, taskID string) ([]byte, error) {
 		Payload: mustMarshalRaw(protocol.TaskAvailablePayload{
 			RuntimeID: runtimeID,
 			TaskID:    taskID,
+		}),
+	})
+}
+
+// poolTaskAvailableFrame builds the pool-targeted task_available frame (W8).
+// RuntimeID stays empty on purpose: a pool task has no runtime binding. Pool +
+// WorkspaceID let every delivery path (local hub and the Redis relay consumer
+// on another API node) apply the same pool/workspace targeting. Old daemons
+// decode the frame, see an empty RuntimeID, and treat it as the same advisory
+// catch-all nudge they already get on WS (re)connect.
+func poolTaskAvailableFrame(workspaceID, pool, taskID string) ([]byte, error) {
+	return json.Marshal(protocol.Message{
+		Type: protocol.EventDaemonTaskAvailable,
+		Payload: mustMarshalRaw(protocol.TaskAvailablePayload{
+			TaskID:      taskID,
+			Pool:        pool,
+			WorkspaceID: workspaceID,
 		}),
 	})
 }
@@ -612,6 +800,22 @@ func (h *Hub) register(c *client) {
 		}
 		conns[c] = true
 	}
+	// Pool index (W8): one entry per distinct pool the connection's runtimes
+	// live in. Wakeups dedupe by connection (map), so a daemon with several
+	// runtimes in one pool is woken once.
+	poolSeen := make(map[string]struct{}, len(c.pools))
+	for _, pool := range c.pools {
+		if _, ok := poolSeen[pool]; ok {
+			continue
+		}
+		poolSeen[pool] = struct{}{}
+		conns := h.byPool[pool]
+		if conns == nil {
+			conns = make(map[*client]bool)
+			h.byPool[pool] = conns
+		}
+		conns[c] = true
+	}
 	workspaceIDs := c.identity.AuthorizedWorkspaceIDs()
 	for _, workspaceID := range workspaceIDs {
 		conns := h.byWorkspace[workspaceID]
@@ -657,6 +861,23 @@ func (h *Hub) unregister(c *client) {
 			delete(conns, c)
 			if len(conns) == 0 {
 				delete(h.byRuntime, runtimeID)
+			}
+		}
+	}
+	unregisterPools := make([]string, 0, len(c.pools))
+	poolSeen := make(map[string]struct{}, len(c.pools))
+	for _, pool := range c.pools {
+		if _, ok := poolSeen[pool]; ok {
+			continue
+		}
+		poolSeen[pool] = struct{}{}
+		unregisterPools = append(unregisterPools, pool)
+	}
+	for _, pool := range unregisterPools {
+		if conns := h.byPool[pool]; conns != nil {
+			delete(conns, c)
+			if len(conns) == 0 {
+				delete(h.byPool, pool)
 			}
 		}
 	}
@@ -864,7 +1085,7 @@ func (c *client) handleHeartbeatFrame(raw json.RawMessage) {
 	// that keeps the HTTP heartbeat from putting a per-call timeout on
 	// PopPending. The natural bound is the read pump's lifetime (the conn
 	// closes if the daemon goes away) plus Redis's own server-side limits.
-	ack, err := handler(context.Background(), c.identity, payload.RuntimeID, payload.SupportsBatchImport)
+	ack, err := handler(context.Background(), c.identity, payload)
 	if err != nil {
 		slog.Warn("daemon websocket heartbeat handler failed",
 			"error", err,

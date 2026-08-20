@@ -107,6 +107,9 @@ func init() {
 	f.Bool("no-auto-update", false, "Disable periodic CLI self-update (env: MULTICA_DAEMON_AUTO_UPDATE=false)")
 	f.Duration("auto-update-interval", 0, "How often to poll GitHub for a newer release (env: MULTICA_DAEMON_AUTO_UPDATE_INTERVAL)")
 	f.Bool("no-auto-reload", false, "Disable restarting when the multica binary on disk changes version (env: MULTICA_DAEMON_AUTO_RELOAD=false)")
+	f.String("pool", "", "Runtime pool this daemon's runtimes join (env: MULTICA_DAEMON_POOL, default \"default\")")
+	f.String("labels", "", "Comma-separated k=v runtime labels for pool scheduling, e.g. gpu=true,region=us (env: MULTICA_DAEMON_LABELS)")
+	f.String("capability-actions", "", "Comma-separated capability actions this daemon advertises (env: MULTICA_DAEMON_CAPABILITY_ACTIONS, default \"code-edit,test\")")
 
 	daemonLogsCmd.Flags().BoolP("follow", "f", false, "Follow log output")
 	daemonLogsCmd.Flags().IntP("lines", "n", 50, "Number of lines to show")
@@ -129,6 +132,9 @@ func init() {
 	rf.Bool("no-auto-update", false, "Disable periodic CLI self-update (env: MULTICA_DAEMON_AUTO_UPDATE=false)")
 	rf.Duration("auto-update-interval", 0, "How often to poll GitHub for a newer release (env: MULTICA_DAEMON_AUTO_UPDATE_INTERVAL)")
 	rf.Bool("no-auto-reload", false, "Disable restarting when the multica binary on disk changes version (env: MULTICA_DAEMON_AUTO_RELOAD=false)")
+	rf.String("pool", "", "Runtime pool this daemon's runtimes join (env: MULTICA_DAEMON_POOL, default \"default\")")
+	rf.String("labels", "", "Comma-separated k=v runtime labels for pool scheduling, e.g. gpu=true,region=us (env: MULTICA_DAEMON_LABELS)")
+	rf.String("capability-actions", "", "Comma-separated capability actions this daemon advertises (env: MULTICA_DAEMON_CAPABILITY_ACTIONS, default \"code-edit,test\")")
 
 	df := daemonDiskUsageCmd.Flags()
 	df.Bool("by-workspace", false, "Aggregate output by workspace instead of by task")
@@ -980,6 +986,11 @@ func runDaemonForeground(cmd *cobra.Command) error {
 		WorkspacesRoot: workspacesRoot,
 		Profile:        profile,
 		HealthPort:     healthPortForProfile(profile),
+		// Pool scheduling identity (W2). LoadConfig applies the env vars
+		// and defaults when these flags are unset.
+		Pool:              flagString(cmd, "pool"),
+		Labels:            flagString(cmd, "labels"),
+		CapabilityActions: flagString(cmd, "capability-actions"),
 	}
 	pollFlag, _ := cmd.Flags().GetDuration("poll-interval")
 	pollOverride, err := resolveDaemonDurationOverride(pollFlag, "MULTICA_DAEMON_POLL_INTERVAL", fileCfg.PollInterval)

@@ -23,6 +23,13 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	workspaceIDs := make([]string, 0, len(runtimeIDs))
 	seenWorkspaceIDs := make(map[string]struct{}, len(runtimeIDs))
+	// W8: runtime → pool snapshot captured at connect time so the hub can
+	// target pool-task wakeups without a DB read on the wakeup hot path. The
+	// rows are already loaded for the workspace/daemon access check below, so
+	// this costs nothing extra. Stale only until the daemon reconnects; a
+	// missed targeted wakeup falls back to the workspace fanout, so a mid-
+	// connection pool change degrades to a (correct, slightly wider) hint.
+	runtimePools := make(map[string]string, len(runtimeIDs))
 	for _, runtimeID := range runtimeIDs {
 		rt, ok := h.requireDaemonRuntimeAccess(w, r, runtimeID)
 		if !ok {
@@ -39,6 +46,9 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 				workspaceIDs = append(workspaceIDs, workspaceID)
 			}
 		}
+		if rt.Pool != "" {
+			runtimePools[runtimeID] = rt.Pool
+		}
 	}
 
 	primaryWorkspaceID := ""
@@ -54,6 +64,7 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 		RuntimeIDs:    runtimeIDs,
 		ClientVersion: r.Header.Get("X-Client-Version"),
 		Capabilities:  r.Header.Get("X-Client-Capabilities"),
+		RuntimePools:  runtimePools,
 	})
 }
 

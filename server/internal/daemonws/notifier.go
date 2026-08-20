@@ -48,6 +48,35 @@ func (n *RelayNotifier) NotifyTaskAvailable(runtimeID, taskID string) {
 	M.WakeupPublishedTotal.Add(1)
 }
 
+// NotifyPoolTaskAvailable (W8) is the pool-task twin of NotifyTaskAvailable:
+// local delivery through the hub's pool index plus the same frame on the relay
+// so the API node actually holding each pool daemon's socket can deliver it.
+// Shard key is the pool name: pool wakeups for one pool stay ordered relative
+// to each other, and a dropped hint only costs the daemon its next poll.
+func (n *RelayNotifier) NotifyPoolTaskAvailable(workspaceID, pool, taskID string) {
+	if pool == "" {
+		return
+	}
+	eventID := ulid.Make().String()
+	if n.local != nil {
+		n.local.notifyPoolTaskAvailable(workspaceID, pool, taskID, eventID)
+	}
+	if n.relay == nil {
+		return
+	}
+	frame, err := poolTaskAvailableFrame(workspaceID, pool, taskID)
+	if err != nil {
+		M.WakeupPublishErrors.Add(1)
+		return
+	}
+	if err := n.relay.PublishWithID(realtime.ScopeDaemonRuntime, pool, "", frame, eventID); err != nil {
+		M.WakeupPublishErrors.Add(1)
+		slog.Warn("daemon websocket pool wakeup publish failed", "error", err, "workspace_id", workspaceID, "pool", pool, "task_id", taskID)
+		return
+	}
+	M.WakeupPublishedTotal.Add(1)
+}
+
 func (n *RelayNotifier) NotifyRuntimeProfilesChanged(workspaceID, profileID string) {
 	if workspaceID == "" {
 		return

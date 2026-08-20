@@ -2567,7 +2567,9 @@ func (h *Handler) enqueueSingleCommentTrigger(ctx context.Context, issue db.Issu
 			}
 			return nil
 		}
-		if _, err := h.TaskService.EnqueueTaskForIssue(ctx, issue, triggerCommentID); err != nil {
+		// W7: issue-assignee enqueues flow through the TaskScheduler seam;
+		// the default adapter delegates to TaskService.EnqueueTaskForIssue.
+		if _, err := h.scheduler().Enqueue(ctx, service.EnqueueRequest{Issue: issue, TriggerCommentID: triggerCommentID}); err != nil {
 			slog.Warn("enqueue agent task on comment failed", "issue_id", uuidToString(issue.ID), "error", err)
 			return err
 		}

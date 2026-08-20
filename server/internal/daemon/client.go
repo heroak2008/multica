@@ -194,6 +194,7 @@ func daemonClientCapabilities() string {
 		protocol.DaemonCapabilityRemoteMCPV1,
 		protocol.DaemonCapabilityLocalWorktreeV1,
 		protocol.DaemonCapabilityRPCV1,
+		protocol.DaemonCapabilityPoolSchedV1,
 	}, ",")
 }
 
@@ -338,6 +339,28 @@ func (c *Client) ResolveSkillBundle(ctx context.Context, runtimeID, taskID strin
 
 func (c *Client) ExtendTaskPrepareLease(ctx context.Context, runtimeID, taskID string) error {
 	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/runtimes/%s/tasks/%s/prepare-lease", runtimeID, taskID), map[string]any{}, nil)
+}
+
+// ExtendTaskLease renews the W4 execution lease. The server returns 409 when
+// this runtime no longer owns the lease or the task is already terminal, and
+// 404 when the flag is off / the task is gone — callers should treat both as
+// permanent for this claim generation and stop renewing (no panic, no retry).
+func (c *Client) ExtendTaskLease(ctx context.Context, taskID, runtimeID string) error {
+	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/tasks/%s/lease/extend", taskID), map[string]any{
+		"runtime_id": runtimeID,
+	}, nil)
+}
+
+// isTaskLeaseRenewalRejected reports whether err is the server's permanent
+// refusal to renew a task lease (404 flag-off/task-gone, 409 not-owner/
+// terminal). Transient errors (5xx, timeouts) return false so the renewal
+// loop keeps trying until the lease's own TTL verdict.
+func isTaskLeaseRenewalRejected(err error) bool {
+	var reqErr *requestError
+	if !errors.As(err, &reqErr) {
+		return false
+	}
+	return reqErr.StatusCode == http.StatusNotFound || reqErr.StatusCode == http.StatusConflict
 }
 
 func (c *Client) StartTask(ctx context.Context, taskID string) error {
@@ -525,12 +548,22 @@ type (
 	PendingLocalSkillImport = protocol.DaemonHeartbeatPendingLocalSkillImport
 )
 
-func (c *Client) SendHeartbeat(ctx context.Context, runtimeID string) (*HeartbeatResponse, error) {
+// SendHeartbeat posts one heartbeat for runtimeID. poolInfo is the optional
+// W2 pool-scheduling triple; pass nil (or a zero Pool) to beat exactly
+// like a pre-pool daemon. The pool/labels/capabilities keys are omitted when
+// unset and ignored by old servers when present.
+func (c *Client) SendHeartbeat(ctx context.Context, runtimeID string, poolInfo *RuntimePoolInfo) (*HeartbeatResponse, error) {
 	var resp HeartbeatResponse
-	if err := c.postJSON(ctx, "/api/daemon/heartbeat", map[string]any{
+	body := map[string]any{
 		"runtime_id":            runtimeID,
 		"supports_batch_import": true,
-	}, &resp); err != nil {
+	}
+	if poolInfo != nil && poolInfo.Pool != "" {
+		body["pool"] = poolInfo.Pool
+		body["labels"] = poolInfo.Labels
+		body["capabilities"] = poolInfo.Capabilities
+	}
+	if err := c.postJSON(ctx, "/api/daemon/heartbeat", body, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

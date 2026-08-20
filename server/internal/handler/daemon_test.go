@@ -1082,7 +1082,7 @@ func TestHandleDaemonWSHeartbeat_RuntimeGoneReturnsAckNotError(t *testing.T) {
 	missingRuntime := uuid.New().String()
 	ack, err := testHandler.HandleDaemonWSHeartbeat(context.Background(),
 		daemonws.ClientIdentity{WorkspaceID: testWorkspaceID},
-		missingRuntime, false)
+		protocol.DaemonHeartbeatRequestPayload{RuntimeID: missingRuntime})
 	if err != nil {
 		t.Fatalf("HandleDaemonWSHeartbeat: unexpected error %v", err)
 	}
@@ -1136,7 +1136,7 @@ func TestHandleDaemonWSHeartbeat_AllowsAnyAuthorizedWorkspace(t *testing.T) {
 
 	ack, err := testHandler.HandleDaemonWSHeartbeat(ctx,
 		daemonws.ClientIdentity{WorkspaceIDs: []string{testWorkspaceID, workspaceID}},
-		runtimeID, false)
+		protocol.DaemonHeartbeatRequestPayload{RuntimeID: runtimeID})
 	if err != nil {
 		t.Fatalf("HandleDaemonWSHeartbeat: unexpected error %v", err)
 	}
@@ -3173,15 +3173,16 @@ func TestCompleteTask_AssignmentTriggered_DoesNotSuppressTrivialDoneOutput(t *te
 }
 
 type claimRuntimeGuardTask struct {
-	PriorSessionID           string   `json:"prior_session_id"`
-	PriorWorkDir             string   `json:"prior_work_dir"`
-	ChatMessage              string   `json:"chat_message"`
-	ThreadName               string   `json:"thread_name"`
-	QuickCreateAttachmentIDs []string `json:"quick_create_attachment_ids"`
-	QuickCreatePriority      string   `json:"quick_create_priority"`
-	QuickCreateDueDate       string   `json:"quick_create_due_date"`
-	ProjectID                string   `json:"project_id"`
-	ProjectDescription       string   `json:"project_description"`
+	ID                        string   `json:"id"`
+	PriorSessionID            string   `json:"prior_session_id"`
+	PriorWorkDir              string   `json:"prior_work_dir"`
+	ChatMessage               string   `json:"chat_message"`
+	ThreadName                string   `json:"thread_name"`
+	QuickCreateAttachmentIDs  []string `json:"quick_create_attachment_ids"`
+	QuickCreatePriority       string   `json:"quick_create_priority"`
+	QuickCreateDueDate        string   `json:"quick_create_due_date"`
+	ProjectID                 string   `json:"project_id"`
+	ProjectDescription        string   `json:"project_description"`
 }
 
 func claimTaskForRuntimeGuard(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {

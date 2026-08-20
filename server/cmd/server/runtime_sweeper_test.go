@@ -31,6 +31,22 @@ func setupSweeperTestFixture(t *testing.T, taskStatus string) (string, string, s
 		t.Fatalf("failed to find test agent: %v", err)
 	}
 
+	// Earlier package tests can strand queued/dispatched work on this SHARED
+	// agent (e.g. an autopilot dispatch whose run row was deleted, leaving the
+	// task behind via ON DELETE SET NULL). Such a row would both steal the
+	// claim in TestLeaseSweepRetryChildClaimable and keep the agent "working"
+	// in the status-reconcile assertions, so retire anything that predates
+	// this test before seeding its own task. Only non-terminal rows on this
+	// agent are touched, and every row here belongs to an already-finished
+	// test whose own assertions are done.
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent_task_queue
+		SET status = 'cancelled', completed_at = now()
+		WHERE agent_id = $1 AND status IN ('queued', 'dispatched')
+	`, agentID); err != nil {
+		t.Fatalf("failed to retire stranded tasks: %v", err)
+	}
+
 	// Create an issue assigned to the agent
 	var issueID string
 	err = testPool.QueryRow(ctx, `
@@ -796,11 +812,23 @@ func TestExpireStaleQueuedTasks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExpireStaleQueuedTasks failed: %v", err)
 	}
-	if len(failed) != 1 {
-		t.Fatalf("expected exactly 1 expired task, got %d", len(failed))
+	// Other packages sharing this test database may contribute their own
+	// stale queued rows to the same sweep, so assert membership rather than
+	// an exact count: our old task must be expired, our fresh task must not.
+	oldExpired, freshExpired := false, false
+	for _, f := range failed {
+		switch f.ID.Bytes {
+		case parseUUIDBytes(oldTaskID):
+			oldExpired = true
+		case parseUUIDBytes(freshTaskID):
+			freshExpired = true
+		}
 	}
-	if failed[0].ID.Bytes != parseUUIDBytes(oldTaskID) {
-		t.Fatalf("expired the wrong task: got %x", failed[0].ID.Bytes)
+	if !oldExpired {
+		t.Fatalf("old task was not expired by the sweep")
+	}
+	if freshExpired {
+		t.Fatalf("fresh task must not be expired by the sweep")
 	}
 
 	// DB assertions: old → failed/queued_expired, fresh → still queued.

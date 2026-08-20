@@ -549,6 +549,21 @@ WHERE id = $1 AND issue_id IS NULL
 -- attempt=3, max_attempts=3 rather than leaking attempt=3, max_attempts=2 to the
 -- task API (MUL-4910). The Go retryAttemptCeiling already refuses to raise a
 -- disabled (max_attempts<=1) task, so this only ever widens, never revives.
+--
+-- Pool lineage (W6/W10): a parent that carries pool scheduling (p.pool IS NOT
+-- NULL) retries BACK INTO THE POOL. The child inherits pool + runtime_selector
+-- and is inserted with runtime_id NULL — the lease/offline failure being
+-- retried is by construction about the runtime that held the parent, and the
+-- whole point of a pool task is that any healthy runtime in the pool may pick
+-- the attempt up. Copying p.runtime_id instead would pin the retry to the
+-- runtime that just died (it is also excluded from ListQueuedPoolTasks, whose
+-- runtime_id IS NULL predicate is the pool claim's eligibility gate), so the
+-- retry would sit unclaimable until that exact runtime came back. Legacy
+-- parents (pool NULL) keep copying p.runtime_id: migration 251's
+-- agent_task_queue_active_requires_runtime CHECK requires a non-terminal row
+-- to carry either runtime_id or pool, and the legacy claim path resolves
+-- candidates per runtime, so a NULL runtime there would make the retry
+-- unclaimable AND violate the CHECK.
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, chat_session_id, autopilot_run_id,
     status, priority, trigger_comment_id, coalesced_comment_ids, trigger_summary, context,
@@ -557,10 +572,12 @@ INSERT INTO agent_task_queue (
     squad_id, originator_user_id, accountable_user_id, runtime_mcp_overlay, runtime_connected_apps,
     originator_source, delegated_from_task_id, rule_version_id,
     trigger_evidence_kind, trigger_evidence_ref_id, retry_of_task_id,
-    chat_input_task_id, fire_at
+    chat_input_task_id, fire_at, pool, runtime_selector
 )
 SELECT
-    p.agent_id, p.runtime_id, p.issue_id, p.chat_session_id, p.autopilot_run_id,
+    p.agent_id,
+    CASE WHEN p.pool IS NOT NULL THEN NULL ELSE p.runtime_id END,
+    p.issue_id, p.chat_session_id, p.autopilot_run_id,
     CASE WHEN sqlc.narg(fire_at)::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.context,
@@ -576,10 +593,11 @@ SELECT
     sqlc.narg(runtime_connected_apps),
     p.originator_source, p.delegated_from_task_id, p.rule_version_id,
     p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.id,
-    p.chat_input_task_id, sqlc.narg(fire_at)
+    p.chat_input_task_id, sqlc.narg(fire_at),
+    p.pool, p.runtime_selector
 FROM agent_task_queue p
 WHERE p.id = $1
-  AND lock_task_owner_rows(p.agent_id, p.issue_id, p.runtime_id)
+  AND lock_task_owner_rows(p.agent_id, p.issue_id, CASE WHEN p.pool IS NOT NULL THEN NULL ELSE p.runtime_id END)
 RETURNING *;
 
 -- name: CancelAgentTasksByIssue :many
@@ -727,6 +745,11 @@ UPDATE agent_task_queue
 SET status = 'queued',
     dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
+    -- W4: the execution lease belongs to the failed claim generation; the
+    -- next claim re-stamps it (or leaves both columns NULL when the
+    -- MULTICA_LEASE_V2 flag is off, which is also their pre-claim value).
+    lease_expires_at = NULL,
+    lease_owner_runtime_id = NULL,
     delivered_comment_ids = '{}'
 WHERE id = @task_id
   AND runtime_id = @runtime_id
@@ -793,6 +816,75 @@ WHERE id = $1
   AND status IN ('dispatched', 'waiting_local_directory')
   AND started_at IS NULL
 RETURNING *;
+
+-- name: SetAgentTaskLease :one
+-- W4 (MULTICA_LEASE_V2): stamps the execution lease on a freshly claimed (or
+-- reclaimed) task. The claiming runtime becomes the lease owner and the only
+-- actor allowed to renew it via ExtendAgentTaskLease; the sweeper reaps the
+-- row once lease_expires_at lapses. Status filter mirrors the claim outcome
+-- (dispatched, never started) so a row that raced into running/terminal
+-- between claim and this write is left alone instead of silently re-leased.
+-- Only called when the lease-v2 flag is on; flag-off claim paths never touch
+-- these columns, keeping the legacy SQL byte-identical.
+UPDATE agent_task_queue
+SET lease_expires_at = now() + make_interval(secs => @lease_secs::double precision),
+    lease_owner_runtime_id = @lease_owner_runtime_id
+WHERE id = @task_id
+  AND status = 'dispatched'
+RETURNING *;
+
+-- name: ExtendAgentTaskLease :one
+-- W4 (MULTICA_LEASE_V2): renews the execution lease. Matches only when the
+-- caller is the recorded lease owner AND the task is still non-terminal, so
+-- a zombie daemon that wakes after the sweeper failed+retried its task gets
+-- zero rows (handler maps that to 409) instead of reviving a finished run.
+-- waiting_local_directory is included because the daemon parks there while
+-- holding the task; its renewal loop must survive the park (the sweeper's
+-- lease branch still only reaps dispatched/running, mirroring FailStaleTasks).
+UPDATE agent_task_queue
+SET lease_expires_at = now() + make_interval(secs => @lease_secs::double precision)
+WHERE id = @task_id
+  AND lease_owner_runtime_id = @lease_owner_runtime_id
+  AND status IN ('dispatched', 'running', 'waiting_local_directory')
+RETURNING *;
+
+-- name: FailExpiredLeaseTasks :many
+-- W4 (MULTICA_LEASE_V2) sweeper branch: fails dispatched/running tasks whose
+-- execution lease lapsed. failure_reason='lease_expired' is a retryableReason,
+-- so HandleFailedTasks → MaybeRetryFailedTask requeues within attempt budget;
+-- the retry child (CreateRetryTask) is a fresh row and inherits NULL leases.
+-- Lease columns are cleared here so the terminal row is invisible to this
+-- query (lease_expires_at IS NOT NULL predicate) and a partitioned owner's
+-- late renew can never match it again. The CTE's FOR UPDATE SKIP LOCKED plus
+-- the outer UPDATE's re-check of every predicate keeps this safe against a
+-- concurrent claim/extend/complete racing the same row — same concurrency
+-- contract as ExpireStaleQueuedTasks. Capped per tick so a mass expiry (e.g.
+-- a fleet-wide daemon outage) drains incrementally instead of holding one
+-- long transaction.
+WITH victims AS (
+    SELECT id FROM agent_task_queue
+    WHERE status IN ('dispatched', 'running')
+      AND lease_expires_at IS NOT NULL
+      AND lease_expires_at < now()
+    ORDER BY lease_expires_at ASC
+    LIMIT @max_per_tick::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE agent_task_queue t
+SET status = 'failed',
+    completed_at = now(),
+    error = 'task lease expired',
+    failure_reason = 'lease_expired',
+    wait_reason = NULL,
+    prepare_lease_expires_at = NULL,
+    lease_expires_at = NULL,
+    lease_owner_runtime_id = NULL
+FROM victims v
+WHERE t.id = v.id
+  AND t.status IN ('dispatched', 'running')
+  AND t.lease_expires_at IS NOT NULL
+  AND t.lease_expires_at < now()
+RETURNING t.*;
 
 -- name: StartAgentTask :one
 -- Transitions a task to running. Accepts either 'dispatched' (the normal
@@ -1623,6 +1715,84 @@ WHERE runtime_id = ANY(@runtime_ids::uuid[])
   AND status = 'deferred'
   AND fire_at <= now()
 RETURNING *;
+
+-- name: ListQueuedPoolTasks :many
+-- Pool-claim candidate listing (W6): returns up to @max_tasks queued pool
+-- tasks in one pool that no runtime has been assigned yet, in the same
+-- priority/FIFO order the claim loop walks. Read-only — the caller
+-- (TaskService.ClaimPoolTaskForRuntime) parses each row's runtime_selector,
+-- matches runtimes in memory via poolsched.Match, and only then attempts an
+-- atomic ClaimPoolTask for the first task whose selector the claiming runtime
+-- satisfies. Backed by idx_agent_task_queue_pool_queued (migration 345).
+--
+-- Workspace-scoped through the owning agent, NOT through the pool column:
+-- pool names are not unique per workspace ('default' is every deployment's
+-- implicit pool), so a bare pool filter would list another tenant's tasks and
+-- let one workspace's daemon race claims against a foreign queue. The agent
+-- join is the same tenant guard GetAgentTaskInWorkspace uses; every task row
+-- has an agent (agent_id is NOT NULL with ON DELETE CASCADE).
+SELECT atq.* FROM agent_task_queue atq
+JOIN agent a ON a.id = atq.agent_id
+WHERE atq.pool = @pool
+  AND atq.runtime_id IS NULL
+  AND atq.status = 'queued'
+  AND a.workspace_id = @workspace_id
+ORDER BY atq.priority DESC, atq.created_at ASC
+LIMIT @max_tasks::int;
+
+-- name: ClaimPoolTask :one
+-- Pool claim (W6): atomically claims ONE specific queued pool task for the
+-- claiming runtime, in a single UPDATE ... FOR UPDATE SKIP LOCKED statement —
+-- the same one-statement, one-locked-row concurrency contract as
+-- ClaimAgentTask. The service layer has already ordered the pool's queued
+-- tasks (ListQueuedPoolTasks), found the first whose runtime_selector the
+-- claiming runtime satisfies (poolsched.Match), and resolved the runtime's
+-- remaining agent concurrency budget; this UPDATE is the atomic last hop that
+-- makes that decision stick. Two runtimes racing for the same row contend on
+-- the row lock and SKIP LOCKED makes exactly one win — the loser sees
+-- pgx.ErrNoRows and its caller moves on to the next task.
+--
+-- The WHERE clause re-checks every pre-claim invariant at apply time (same
+-- task, same pool, still queued, still no runtime), so a row that raced into
+-- another runtime's claim between the listing and this UPDATE is filtered out
+-- instead of being clobbered — the same defense-in-depth pattern ClaimAgentTask
+-- and the sweepers use. Task-side filtering is intentionally minimal because
+-- the selector's hard constraints (labels / tools / actions / os / arch,
+-- online status, occupancy) live on the RUNTIME side and were enforced by
+-- Match; the runtime_id slot itself is the serializable resource being claimed.
+--
+-- Fenced against workspace teardown like every other runtime_id assignment:
+-- lock_task_owner_rows (migration 284) locks the task's agent workspace and
+-- the claiming runtime's workspace rows in this same transaction and returns
+-- false once either is gone, so a claim racing a workspace delete writes no
+-- row instead of stranding a dispatched task in a deleted workspace. The
+-- task's own agent_id is passed through unchanged — a pool claim only ADDS a
+-- runtime owner, it never moves the task between agents.
+--
+-- Per-(issue, agent) serialization (the NOT EXISTS block in ClaimAgentTask)
+-- is not duplicated here: the caller skips an agent whose budget the
+-- CountRunningTasks check shows spent, and idx_one_pending_task_per_issue_agent
+-- physically prevents a second queued row for the same (issue, agent) from
+-- existing. prepare_lease is stamped exactly like ClaimAgentTask so the
+-- dispatched→started window is protected identically on both paths; the W4
+-- execution lease is stamped by setTaskLease in the same transaction, matching
+-- the legacy claim's arrangement.
+UPDATE agent_task_queue AS t
+SET runtime_id = @runtime_id,
+    status = 'dispatched',
+    dispatched_at = now(),
+    prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
+WHERE t.id = @task_id
+  AND t.pool = @pool
+  AND t.runtime_id IS NULL
+  AND t.status = 'queued'
+  AND lock_task_owner_rows(
+          (SELECT t2.agent_id FROM agent_task_queue t2 WHERE t2.id = @task_id),
+          NULL,
+          @runtime_id
+      )
+RETURNING t.*;
+
 
 -- name: CancelDeferredEscalationsForTask :many
 UPDATE agent_task_queue

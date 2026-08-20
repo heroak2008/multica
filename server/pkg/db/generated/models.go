@@ -96,6 +96,10 @@ type AgentRuntime struct {
 	Visibility     string             `json:"visibility"`
 	ProfileID      pgtype.UUID        `json:"profile_id"`
 	CustomName     pgtype.Text        `json:"custom_name"`
+	Pool           string             `json:"pool"`
+	Labels         []byte             `json:"labels"`
+	Capabilities   []byte             `json:"capabilities"`
+	MaxConcurrency int32              `json:"max_concurrency"`
 }
 
 type AgentSkill struct {
@@ -163,13 +167,17 @@ type AgentTaskQueue struct {
 	// The row id referenced by trigger_evidence_kind (a comment id, autopilot_run id, rule_version id, source task id, ...). No FK; resolvable per-kind in the app layer (MUL-4302 §2).
 	TriggerEvidenceRefID pgtype.UUID `json:"trigger_evidence_ref_id"`
 	// The one human accountable for this run, for audit / visibility / cost only — NEVER consulted for authorization (that is originator_user_id). Invariant: when originator_user_id IS NOT NULL, this equals it; the two diverge only when originator_user_id IS NULL (autopilot rule_owner / degraded owner_fallback name an accountable human while authorization carries none). No FK, no cascade (MUL-4302 §1/§7). NULL means no accountable human was resolved: a pre-migration row, OR a NEW row whose audit source is not-yet-resolved / unattributed (e.g. run_only autopilot until rule_owner lands) — NOT pre-migration only.
-	AccountableUserID         pgtype.UUID `json:"accountable_user_id"`
-	SessionRolloutMissing     bool        `json:"session_rollout_missing"`
-	RetiredSessionID          pgtype.Text `json:"retired_session_id"`
-	QuickActionsDisabled      bool        `json:"quick_actions_disabled"`
-	RegenerateQuickActionsFor pgtype.UUID `json:"regenerate_quick_actions_for"`
-	PluginExecutionManifestID pgtype.UUID `json:"plugin_execution_manifest_id"`
-	BranchName                pgtype.Text `json:"branch_name"`
+	AccountableUserID         pgtype.UUID        `json:"accountable_user_id"`
+	SessionRolloutMissing     bool               `json:"session_rollout_missing"`
+	RetiredSessionID          pgtype.Text        `json:"retired_session_id"`
+	QuickActionsDisabled      bool               `json:"quick_actions_disabled"`
+	RegenerateQuickActionsFor pgtype.UUID        `json:"regenerate_quick_actions_for"`
+	PluginExecutionManifestID pgtype.UUID        `json:"plugin_execution_manifest_id"`
+	BranchName                pgtype.Text        `json:"branch_name"`
+	RuntimeSelector           []byte             `json:"runtime_selector"`
+	Pool                      pgtype.Text        `json:"pool"`
+	LeaseExpiresAt            pgtype.Timestamptz `json:"lease_expires_at"`
+	LeaseOwnerRuntimeID       pgtype.UUID        `json:"lease_owner_runtime_id"`
 }
 
 type AgentToLabel struct {

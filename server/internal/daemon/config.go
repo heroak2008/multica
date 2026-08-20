@@ -74,7 +74,17 @@ const (
 	DefaultGCHermesSessionTTL             = 14 * 24 * time.Hour // 14 days — reclaim per-conversation Hermes session stores untouched this long (matches Codex: these hold transcripts, and losing an idle one restarts the thread rather than the agent's notes)
 	DefaultGCRepoTTL                      = 30 * 24 * time.Hour // 30 days — evict a bare repo cache no task has checked out this long
 	DefaultAutoUpdateCheckInterval        = 6 * time.Hour       // how often the daemon polls GitHub for a newer CLI release
+	// DefaultPool is the runtime pool a daemon joins when the operator does
+	// not pin one (W2). Every pre-pool runtime effectively lived in this
+	// pool, so it is also the column default server-side.
+	DefaultPool = "default"
 )
+
+// DefaultCapabilityActions is the conservative action set advertised when the
+// operator does not configure MULTICA_DAEMON_CAPABILITY_ACTIONS: every daemon
+// can edit code and run tests; anything more (pr-create, deploy, ...) must be
+// opted into explicitly so pool selectors never over-trust a runtime.
+var DefaultCapabilityActions = []string{"code-edit", "test"}
 
 // DefaultGCArtifactPatterns lists basename matches that the GC loop treats as
 // regenerable build artifacts. Kept conservative: only directories that are
@@ -140,6 +150,19 @@ type Config struct {
 	// prefers a matching, executable override over resolving the profile's
 	// command_name on PATH. nil/empty means "always resolve via PATH".
 	ProfileCommandOverrides map[string]string
+
+	// Pool is the runtime pool this daemon's runtimes join (default
+	// "default"). Reported at register and heartbeat time so pool-scheduled
+	// tasks can target it (W2).
+	Pool string
+	// Labels are operator-defined key=value tags advertised on this daemon's
+	// runtimes (e.g. {"gpu":"true","region":"us"}), matched against task
+	// runtime_selector requirements during pool scheduling.
+	Labels map[string]string
+	// CapabilityActions lists the action verbs this daemon claims it can
+	// perform (e.g. "code-edit", "test"). Empty resolves to
+	// DefaultCapabilityActions.
+	CapabilityActions []string
 }
 
 // Overrides allows CLI flags to override environment variables and defaults.
@@ -172,6 +195,14 @@ type Overrides struct {
 	// Single-direction for the same reason as DisableAutoUpdate: the
 	// env/default already resolves to enabled.
 	DisableAutoReload bool
+	// Pool overrides MULTICA_DAEMON_POOL when non-empty.
+	Pool string
+	// Labels overrides MULTICA_DAEMON_LABELS when non-empty. Raw
+	// comma-separated k=v pairs, parsed by LoadConfig.
+	Labels string
+	// CapabilityActions overrides MULTICA_DAEMON_CAPABILITY_ACTIONS when
+	// non-empty. Raw comma-separated verbs, parsed by LoadConfig.
+	CapabilityActions string
 }
 
 // LoadConfig builds the daemon configuration from environment variables
@@ -508,6 +539,26 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		autoReloadEnabled = false
 	}
 
+	// Pool scheduling identity (W2): override > env > default.
+	pool := strings.TrimSpace(envOrDefault("MULTICA_DAEMON_POOL", DefaultPool))
+	if v := strings.TrimSpace(overrides.Pool); v != "" {
+		pool = v
+	}
+	if pool == "" {
+		pool = DefaultPool
+	}
+	labels := labelsFromString(envOrDefault("MULTICA_DAEMON_LABELS", ""))
+	if v := strings.TrimSpace(overrides.Labels); v != "" {
+		labels = labelsFromString(v)
+	}
+	capabilityActions := actionListFromString(envOrDefault("MULTICA_DAEMON_CAPABILITY_ACTIONS", ""))
+	if v := strings.TrimSpace(overrides.CapabilityActions); v != "" {
+		capabilityActions = actionListFromString(v)
+	}
+	if len(capabilityActions) == 0 {
+		capabilityActions = append([]string(nil), DefaultCapabilityActions...)
+	}
+
 	return Config{
 		ServerBaseURL:                   serverBaseURL,
 		DaemonID:                        daemonID,
@@ -549,6 +600,9 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		QwenArgs:                        qwenArgs,
 		QwenpawArgs:                     qwenpawArgs,
 		ProfileCommandOverrides:         profileCommandOverrides,
+		Pool:                            pool,
+		Labels:                          labels,
+		CapabilityActions:               capabilityActions,
 	}, nil
 }
 
@@ -660,6 +714,48 @@ func patternsFromEnv(name string, defaults []string) []string {
 			continue
 		}
 		out = append(out, p)
+	}
+	return out
+}
+
+// labelsFromString parses a comma-separated k=v list (MULTICA_DAEMON_LABELS,
+// --labels) into a label map. Pairs without an '=' or with an empty key are
+// dropped — a typo'd label must not fail daemon startup, it just never
+// matches a selector. Returns nil for empty input so an unconfigured daemon
+// reports no labels rather than an empty-but-present set.
+func labelsFromString(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out map[string]string
+	for _, pair := range strings.Split(raw, ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[key] = strings.TrimSpace(value)
+	}
+	return out
+}
+
+// actionListFromString parses a comma-separated capability-action list
+// (MULTICA_DAEMON_CAPABILITY_ACTIONS, --capability-actions), dropping empty
+// entries. Returns nil for empty input so the caller can apply the default.
+func actionListFromString(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
 	}
 	return out
 }

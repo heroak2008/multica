@@ -332,6 +332,14 @@ type AgentTaskResponse struct {
 	Priority           int32                  `json:"priority"`
 	DispatchedAt       *string                `json:"dispatched_at"`
 	StartedAt          *string                `json:"started_at"`
+	// LeaseExpiresAt (W4, MULTICA_LEASE_V2) is the execution-lease expiry in
+	// RFC3339, present only on claim responses from a lease-v2 server. Its
+	// presence IS the negotiation: a daemon that sees it must renew the lease
+	// (POST /api/daemon/tasks/{id}/lease/extend) for the task's whole
+	// dispatched→running lifetime; when absent the server runs the legacy
+	// timeout-only path and no renewal is expected. omitempty keeps it off
+	// the wire for flag-off servers and non-claim responses.
+	LeaseExpiresAt     *string                `json:"lease_expires_at,omitempty"`
 	CompletedAt        *string                `json:"completed_at"`
 	Result             any                    `json:"result"`
 	Error              *string                `json:"error"`

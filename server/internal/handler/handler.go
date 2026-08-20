@@ -144,6 +144,14 @@ type WorkspaceSetRefreshNotifier interface {
 	NotifyWorkspacesChanged(userID string)
 }
 
+// scheduler returns the TaskScheduler seam over TaskService (W7). Today the
+// only implementation is the Postgres-backed adapter that delegates straight
+// back to TaskService; the accessor exists so call sites depend on the
+// interface and a future implementation can be swapped here, in one place.
+func (h *Handler) scheduler() service.TaskScheduler {
+	return h.TaskService.Scheduler()
+}
+
 // DaemonPendingWorkNotifier pushes a runtime-scoped "heartbeat now" hint to the
 // daemon so a queued heartbeat-carried request (model discovery) is picked up
 // immediately instead of on the daemon's next scheduled tick (MUL-5444).

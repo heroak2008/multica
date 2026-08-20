@@ -27,6 +27,18 @@ const (
 	// everyone else keeps using the HTTP claim endpoint.
 	DaemonCapabilityRPCV1 = "rpc-v1"
 
+	// DaemonCapabilityPoolSchedV1 advertises that the daemon reports its
+	// pool/labels/capabilities triple at register and heartbeat time, so its
+	// runtimes may participate in pool-based task scheduling (tasks carrying a
+	// runtime_selector can be claimed via pool matching). A daemon that does
+	// not declare this capability is never selected for pool claims and keeps
+	// the legacy static agent.runtime_id binding semantics. This is a
+	// PROTOCOL capability — it is deliberately separate from the scheduling
+	// capabilities document the daemon stores in agent_runtime.capabilities
+	// (tools/actions), which is data for the matcher, not a negotiated
+	// protocol feature.
+	DaemonCapabilityPoolSchedV1 = "pool-sched-v1"
+
 	// AppCapabilityChatDraftRestoreV1 is advertised (X-Client-Capabilities) by
 	// app clients that understand the durable draft-restore recovery path:
 	// chat:cancel_finalized as an invalidation hint plus the draft-restores
@@ -92,6 +104,18 @@ type TaskDispatchPayload struct {
 type TaskAvailablePayload struct {
 	RuntimeID string `json:"runtime_id"`
 	TaskID    string `json:"task_id,omitempty"`
+	// Pool (W8) is set only when the wakeup targets a pool task (a task that
+	// carries agent_task_queue.pool instead of a runtime binding). The hub uses
+	// it to wake only connections whose runtimes live in that pool; it is
+	// omitted for legacy tasks so old daemons and old relay frames are
+	// byte-identical. Daemons ignore the field — a wakeup is advisory and the
+	// claim request is unchanged.
+	Pool string `json:"pool,omitempty"`
+	// WorkspaceID (W8) accompanies Pool: pool names are not unique per
+	// workspace ('default' is every deployment's implicit pool), so the
+	// pool-targeted delivery needs the tenant to guard against cross-workspace
+	// leaks. Empty for legacy runtime-scoped wakeups.
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 // RuntimeProfilesChangedPayload is sent from server to daemon as a wakeup hint
@@ -324,6 +348,15 @@ type ChatSessionUpdatedPayload struct {
 type DaemonHeartbeatRequestPayload struct {
 	RuntimeID           string `json:"runtime_id"`
 	SupportsBatchImport bool   `json:"supports_batch_import,omitempty"`
+	// Pool/Labels/Capabilities are the optional pool-scheduling triple (W2).
+	// Daemons advertising DaemonCapabilityPoolSchedV1 send them on every
+	// beat; the server only writes when they differ from the stored row, so
+	// an unchanged heartbeat costs zero extra DB writes. All three are
+	// omitted by old daemons, and old servers ignore the unknown keys
+	// (standard JSON behavior), keeping both downgrade directions safe.
+	Pool         string            `json:"pool,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
 }
 
 // DaemonHeartbeatAckPayload is the server's reply to DaemonHeartbeatRequestPayload.

@@ -46,6 +46,17 @@ type AgentRuntimeResponse struct {
 	LastSeenAt *string `json:"last_seen_at"`
 	CreatedAt  string  `json:"created_at"`
 	UpdatedAt  string  `json:"updated_at"`
+
+	// Pool scheduling fields (W1/W9). All optional on the wire so older
+	// clients keep parsing unchanged; clients must default Pool to
+	// "default", Labels/Capabilities to empty documents, MaxConcurrency to
+	// 0 ("unknown") and CurrentOccupancy to null ("not reported — plain
+	// list reads omit it, only the occupancy-joined read fills it in").
+	Pool             string            `json:"pool,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Capabilities     map[string]any    `json:"capabilities,omitempty"`
+	MaxConcurrency   int32             `json:"max_concurrency,omitempty"`
+	CurrentOccupancy *int64            `json:"current_occupancy,omitempty"`
 }
 
 func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
@@ -57,7 +68,7 @@ func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
 		metadata = map[string]any{}
 	}
 
-	return AgentRuntimeResponse{
+	resp := AgentRuntimeResponse{
 		ID:           uuidToString(rt.ID),
 		WorkspaceID:  uuidToString(rt.WorkspaceID),
 		DaemonID:     textToPtr(rt.DaemonID),
@@ -75,6 +86,66 @@ func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
 		LastSeenAt:   timestampToPtr(rt.LastSeenAt),
 		CreatedAt:    timestampToString(rt.CreatedAt),
 		UpdatedAt:    timestampToString(rt.UpdatedAt),
+	}
+	applyPoolFields(&resp, rt.Pool, rt.Labels, rt.Capabilities, rt.MaxConcurrency)
+	return resp
+}
+
+// occupancyRowToResponse adapts one ListAgentRuntimesWithOccupancyRow (W3)
+// into the shared runtime response, adding current_occupancy on top of the
+// pool scheduling fields (W9). The row carries every column the plain
+// runtimeToResponse reads, so callers never need the double read.
+func occupancyRowToResponse(row db.ListAgentRuntimesWithOccupancyRow) AgentRuntimeResponse {
+	resp := runtimeToResponse(db.AgentRuntime{
+		ID:             row.ID,
+		WorkspaceID:    row.WorkspaceID,
+		DaemonID:       row.DaemonID,
+		Name:           row.Name,
+		RuntimeMode:    row.RuntimeMode,
+		Provider:       row.Provider,
+		Status:         row.Status,
+		DeviceInfo:     row.DeviceInfo,
+		Metadata:       row.Metadata,
+		LastSeenAt:     row.LastSeenAt,
+		CreatedAt:      row.CreatedAt,
+		UpdatedAt:      row.UpdatedAt,
+		OwnerID:        row.OwnerID,
+		Visibility:     row.Visibility,
+		ProfileID:      row.ProfileID,
+		CustomName:     row.CustomName,
+		Pool:           row.Pool,
+		Labels:         row.Labels,
+		Capabilities:   row.Capabilities,
+		MaxConcurrency: row.MaxConcurrency,
+	})
+	occupancy := row.CurrentOccupancy
+	resp.CurrentOccupancy = &occupancy
+	return resp
+}
+
+// applyPoolFields stamps the W1 pool scheduling columns onto a response.
+// Malformed or non-object labels/capabilities documents decode to empty —
+// the same "never fails, never blocks the read" contract poolsched's
+// CandidateFromRow applies on the claim path. An all-zero pool means the
+// row predates W1 (or a fixture wrote no pool), which normalizes to
+// "default" so clients can group without a null branch.
+func applyPoolFields(resp *AgentRuntimeResponse, pool string, labels, capabilities []byte, maxConcurrency int32) {
+	if pool == "" {
+		pool = "default"
+	}
+	resp.Pool = pool
+	resp.MaxConcurrency = maxConcurrency
+	if len(labels) > 0 {
+		var decoded map[string]string
+		if err := json.Unmarshal(labels, &decoded); err == nil {
+			resp.Labels = decoded
+		}
+	}
+	if len(capabilities) > 0 {
+		var decoded map[string]any
+		if err := json.Unmarshal(capabilities, &decoded); err == nil {
+			resp.Capabilities = decoded
+		}
 	}
 }
 
@@ -670,6 +741,106 @@ func canEditRuntime(member db.Member, rt db.AgentRuntime) bool {
 	return rt.OwnerID.Valid && uuidToString(rt.OwnerID) == uuidToString(member.UserID)
 }
 
+// requireEditableRuntime resolves the :runtimeId URL param, loads the row,
+// and enforces the same workspace-membership + canEditRuntime gate the other
+// runtime write endpoints use. The second return value is false once an
+// error response has been written.
+func (h *Handler) requireEditableRuntime(w http.ResponseWriter, r *http.Request) (db.AgentRuntime, db.Member, bool) {
+	runtimeUUID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "runtimeId"), "runtime_id")
+	if !ok {
+		return db.AgentRuntime{}, db.Member{}, false
+	}
+	rt, err := h.Queries.GetAgentRuntime(r.Context(), runtimeUUID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "runtime not found")
+		return db.AgentRuntime{}, db.Member{}, false
+	}
+	member, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found")
+	if !ok {
+		return db.AgentRuntime{}, db.Member{}, false
+	}
+	if !canEditRuntime(member, rt) {
+		writeError(w, http.StatusForbidden, "you can only edit your own runtimes")
+		return db.AgentRuntime{}, db.Member{}, false
+	}
+	return rt, member, true
+}
+
+// DrainAgentRuntime handles POST /api/runtimes/:id/drain (W3). Draining asks
+// the scheduler to stop sending NEW work to this runtime while its in-flight
+// tasks finish. Both 'online' and 'offline' runtimes may be drained; a
+// drained offline runtime stays draining when its heartbeat returns (the
+// heartbeat and register paths guard the flip — see MarkAgentRuntimeOnline
+// and the UpsertAgentRuntime queries). Repeating drain on an already
+// draining runtime is a 200 no-op so operators can retry safely.
+func (h *Handler) DrainAgentRuntime(w http.ResponseWriter, r *http.Request) {
+	rt, member, ok := h.requireEditableRuntime(w, r)
+	if !ok {
+		return
+	}
+
+	if rt.Status != "draining" {
+		updated, err := h.Queries.SetAgentRuntimeDraining(r.Context(), rt.ID)
+		switch {
+		case err == nil:
+			rt = updated
+		case errors.Is(err, pgx.ErrNoRows):
+			// A concurrent drain landed first; the row is already draining.
+			// Re-read so the response carries the committed state.
+			if rt, err = h.Queries.GetAgentRuntime(r.Context(), rt.ID); err != nil {
+				writeError(w, http.StatusNotFound, "runtime not found")
+				return
+			}
+		default:
+			slog.Error("SetAgentRuntimeDraining failed", "error", err, "runtime_id", uuidToString(rt.ID))
+			writeError(w, http.StatusInternalServerError, "failed to drain runtime")
+			return
+		}
+		h.publish(protocol.EventDaemonRegister, uuidToString(rt.WorkspaceID), "member", uuidToString(member.UserID), map[string]any{
+			"action": "update",
+		})
+	}
+
+	writeJSON(w, http.StatusOK, runtimeToResponse(rt))
+}
+
+// UndrainAgentRuntime handles POST /api/runtimes/:id/undrain (W3): hands a
+// draining runtime back to the pool. The row is set to 'online' and the
+// sweeper corrects it to 'offline' within one stale window if the daemon is
+// genuinely gone. Calling undrain on a runtime that is not draining is a 200
+// no-op — the runtime is already eligible (or already offline), which is the
+// state the caller asked for.
+func (h *Handler) UndrainAgentRuntime(w http.ResponseWriter, r *http.Request) {
+	rt, member, ok := h.requireEditableRuntime(w, r)
+	if !ok {
+		return
+	}
+
+	if rt.Status == "draining" {
+		updated, err := h.Queries.ClearAgentRuntimeDraining(r.Context(), rt.ID)
+		switch {
+		case err == nil:
+			rt = updated
+		case errors.Is(err, pgx.ErrNoRows):
+			// A concurrent undrain (or the sweeper) landed first; re-read so
+			// the response carries the committed state.
+			if rt, err = h.Queries.GetAgentRuntime(r.Context(), rt.ID); err != nil {
+				writeError(w, http.StatusNotFound, "runtime not found")
+				return
+			}
+		default:
+			slog.Error("ClearAgentRuntimeDraining failed", "error", err, "runtime_id", uuidToString(rt.ID))
+			writeError(w, http.StatusInternalServerError, "failed to undrain runtime")
+			return
+		}
+		h.publish(protocol.EventDaemonRegister, uuidToString(rt.WorkspaceID), "member", uuidToString(member.UserID), map[string]any{
+			"action": "update",
+		})
+	}
+
+	writeJSON(w, http.StatusOK, runtimeToResponse(rt))
+}
+
 func (h *Handler) runtimeHasLiveProfile(ctx context.Context, rt db.AgentRuntime) (bool, error) {
 	if !rt.ProfileID.Valid {
 		return false, nil
@@ -727,30 +898,40 @@ func canSetRuntimeVisibility(member db.Member, rt db.AgentRuntime) bool {
 func (h *Handler) ListAgentRuntimes(w http.ResponseWriter, r *http.Request) {
 	workspaceID := h.resolveWorkspaceID(r)
 
-	var runtimes []db.AgentRuntime
-	var err error
-
 	if ownerFilter := r.URL.Query().Get("owner"); ownerFilter == "me" {
 		userID, ok := requireUserID(w, r)
 		if !ok {
 			return
 		}
-		runtimes, err = h.Queries.ListAgentRuntimesByOwner(r.Context(), db.ListAgentRuntimesByOwnerParams{
+		runtimes, err := h.Queries.ListAgentRuntimesByOwner(r.Context(), db.ListAgentRuntimesByOwnerParams{
 			WorkspaceID: parseUUID(workspaceID),
 			OwnerID:     parseUUID(userID),
 		})
-	} else {
-		runtimes, err = h.Queries.ListAgentRuntimes(r.Context(), parseUUID(workspaceID))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list runtimes")
+			return
+		}
+		resp := make([]AgentRuntimeResponse, len(runtimes))
+		for i, rt := range runtimes {
+			resp[i] = runtimeToResponse(rt)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
 
+	// W9: the workspace-wide list reads through the occupancy join (W3) so
+	// pool grouping and the current/max concurrency readout come back in
+	// one round trip. `owner=me` keeps the plain owner query — the picker
+	// only needs identity + status, and occupancy adds a task-queue
+	// aggregate to a path that runs inside workspace bootstrap.
+	rows, err := h.Queries.ListAgentRuntimesWithOccupancy(r.Context(), parseUUID(workspaceID))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list runtimes")
 		return
 	}
-
-	resp := make([]AgentRuntimeResponse, len(runtimes))
-	for i, rt := range runtimes {
-		resp[i] = runtimeToResponse(rt)
+	resp := make([]AgentRuntimeResponse, len(rows))
+	for i, row := range rows {
+		resp[i] = occupancyRowToResponse(row)
 	}
 
 	writeJSON(w, http.StatusOK, resp)

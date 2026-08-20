@@ -22,6 +22,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/featureflags"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/internal/poolsched"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/runtimeapps"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -102,6 +103,16 @@ type ComposioOverlayBuilder interface {
 
 type TaskWakeupNotifier interface {
 	NotifyTaskAvailable(runtimeID, taskID string)
+}
+
+// PoolTaskWakeupNotifier (W8) is the optional pool-targeted half of the wakeup
+// contract. A pool task has no runtime binding, so its wakeup is addressed by
+// workspace + pool instead; implementations (the daemon hub / RelayNotifier)
+// deliver it only to pool-sched-v1 connections whose runtimes live in that
+// pool. Notifiers that don't implement it (test stubs, very old wiring) simply
+// never receive pool wakeups — claim polling remains the correctness path.
+type PoolTaskWakeupNotifier interface {
+	NotifyPoolTaskAvailable(workspaceID, pool, taskID string)
 }
 
 // triggerSummaryMaxLen caps the snapshot length so the row stays cheap to
@@ -2971,6 +2982,19 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 			return fmt.Errorf("claim task: %w", err)
 		}
 
+		// W4 (MULTICA_LEASE_V2): stamp the execution lease in the SAME
+		// transaction as the claim so a committed dispatch always carries its
+		// liveness signal. Flag-off skips the write entirely, keeping the
+		// legacy claim path byte-identical. A lease-write failure fails the
+		// claim transaction: rolling back leaves the task queued for the next
+		// poll rather than dispatched without the protection the daemon was
+		// promised.
+		task, err = setTaskLease(ctx, qtx, task)
+		if err != nil {
+			outcome = "error_lease"
+			return err
+		}
+
 		// An idle task-owned direct-chat row may already be visible as the
 		// positional queue head. Normal completion reanchors a successor beside
 		// the assistant outcome before commit; this claim-time query is the
@@ -3075,6 +3099,9 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 	if err == nil {
 		outcome = "reclaimed_dispatched"
 		claimedFlag = true
+		// W4: the reclaimed delivery is a fresh claim generation — restamp the
+		// execution lease so the sweeper measures liveness from this attempt.
+		stale = s.refreshTaskLeaseBestEffort(ctx, stale)
 		slog.Info("stale dispatched task reclaimed",
 			"task_id", util.UUIDToString(stale.ID),
 			"runtime_id", runtimeKey,
@@ -3085,6 +3112,33 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		outcome = "error_reclaim_dispatched"
 		return nil, fmt.Errorf("reclaim stale dispatched task: %w", err)
+	}
+
+	// Pool branch (W6): a daemon that negotiated pool-sched-v1 gets pool tasks
+	// FIRST, before its own statically bound queue. Order matters — "pool
+	// first, legacy second" — because a pool task has no other runtime path:
+	// legacy candidates are reachable through the code below, pool candidates
+	// only through this branch. When the pool has nothing for this runtime the
+	// branch returns (nil, nil) and execution falls through unchanged, so a
+	// bound agent's tasks can never starve behind pool traffic. A daemon
+	// without the capability never enters the branch at all: it keeps the
+	// legacy claim path byte-for-byte, including the EmptyClaim fast path.
+	if poolSchedEnabled(ctx) {
+		poolTask, err := s.ClaimPoolTaskForRuntime(ctx, runtimeID)
+		if err != nil {
+			outcome = "error_pool_claim"
+			return nil, err
+		}
+		if poolTask != nil {
+			claimedFlag = true
+			outcome = "claimed_pool"
+			// Same post-claim side effects as a legacy claim so the rest of
+			// the system sees one dispatch pipeline, not two.
+			s.captureTaskDispatched(ctx, *poolTask)
+			s.ReconcileAgentStatus(ctx, poolTask.AgentID)
+			s.broadcastTaskDispatch(ctx, *poolTask)
+			return poolTask, nil
+		}
 	}
 
 	if s.EmptyClaim.IsEmpty(ctx, runtimeKey) {
@@ -3301,6 +3355,9 @@ func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pg
 		return nil, fmt.Errorf("reclaim stale dispatched tasks: %w", err)
 	}
 	for i := range reclaimed {
+		// W4: same restamp as the singular reclaim path — a reclaimed
+		// redelivery is a fresh claim generation with a fresh lease.
+		reclaimed[i] = s.refreshTaskLeaseBestEffort(ctx, reclaimed[i])
 		claimed = append(claimed, reclaimed[i])
 		slog.Info("stale dispatched task reclaimed (batch)",
 			"task_id", util.UUIDToString(reclaimed[i].ID),
@@ -3358,6 +3415,36 @@ func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pg
 		key := util.UUIDToString(rid)
 		if _, ok := withCandidates[key]; !ok {
 			s.EmptyClaim.MarkEmpty(ctx, key, versions[key])
+		}
+	}
+
+	// 5.5 Pool branch (W6): before the legacy per-agent loop, give each
+	// non-empty runtime one shot at a pool task. Same ordering rationale as
+	// the singular path (ClaimTaskForRuntime): pool tasks are only reachable
+	// here, so they go first; a miss falls through to the legacy loop below,
+	// which never starves. Gated on the same context flag the singular path
+	// reads, so an old daemon's batch is byte-identical.
+	if poolSchedEnabled(ctx) {
+		for _, rid := range nonEmpty {
+			if len(claimed) >= maxTasks {
+				break
+			}
+			poolTask, err := s.ClaimPoolTaskForRuntime(ctx, rid)
+			if err != nil {
+				// Earlier steps commit in their own transactions, so `claimed`
+				// may already hold dispatched tasks — same partial-success rule
+				// as step 6.
+				if len(claimed) > 0 {
+					slog.Error("batch claim: pool claim failed after partial success; returning claimed tasks to avoid loss",
+						"error", err, "claimed", len(claimed))
+					return claimed, nil
+				}
+				return nil, fmt.Errorf("pool claim task: %w", err)
+			}
+			if poolTask == nil {
+				continue
+			}
+			claimed = append(claimed, *poolTask)
 		}
 	}
 
@@ -4277,6 +4364,10 @@ var retryableReasons = map[string]bool{
 	"runtime_recovery":          true,
 	"timeout":                   true,
 	"codex_semantic_inactivity": true,
+	// lease_expired (W4, MULTICA_LEASE_V2): the owning daemon stopped renewing
+	// the execution lease — the same infrastructure-shaped loss as
+	// runtime_offline, so the task requeues within its attempt budget.
+	"lease_expired": true,
 	string(taskfailure.ReasonAgentProviderNetwork):   true,
 	string(taskfailure.ReasonSkillBundleUnavailable): true,
 }
@@ -5211,8 +5302,82 @@ func (s *TaskService) notifyTasksFinished(tasks []db.AgentTaskQueue) {
 // next poll. Order matters — Bump must happen before the wakeup,
 // otherwise the wakeup-driven claim could read the still-current
 // empty verdict and return null.
+//
+// W8: a task with no runtime binding but a pool column is a pool task — it
+// takes the pool branch (see notifyPoolTaskAvailable). A runtime binding, when
+// present, always wins: a requeued pool task keeps the runtime the failed
+// claim stamped (RequeueAgentTaskAfterClaimFailure does not clear it), so the
+// legacy runtime-scoped wakeup remains the precise address for it.
 func (s *TaskService) notifyTaskAvailable(task db.AgentTaskQueue) {
+	if !task.RuntimeID.Valid && task.Pool.Valid && strings.TrimSpace(task.Pool.String) != "" {
+		s.notifyPoolTaskAvailable(context.Background(), task)
+		return
+	}
 	s.notifyRuntimeMayHaveWork(task.RuntimeID, util.UUIDToString(task.ID))
+}
+
+// notifyPoolTaskAvailable is the W8 pool-task wakeup: it bumps the empty-claim
+// version of every runtime in the task's pool (so the daemon the wakeup
+// reaches is not short-circuited by a cached empty verdict — without this a
+// pool task enqueued onto an idle pool would wait out the 3-minute empty-key
+// TTL) and then emits the pool-targeted wakeup.
+func (s *TaskService) notifyPoolTaskAvailable(ctx context.Context, task db.AgentTaskQueue) {
+	poolName := strings.TrimSpace(task.Pool.String)
+	taskID := util.UUIDToString(task.ID)
+	for _, runtimeID := range s.poolRuntimeIDsForWakeup(ctx, task, poolName) {
+		s.EmptyClaim.Bump(ctx, runtimeID)
+	}
+	if s.Wakeup == nil {
+		return
+	}
+	notifier, ok := s.Wakeup.(PoolTaskWakeupNotifier)
+	if !ok {
+		// A notifier without the W8 surface cannot target a pool. Say so once
+		// per task rather than silently skipping: a pool deployment wired with
+		// a legacy notifier would otherwise look "queued but never claimed"
+		// until someone reads the poll interval.
+		slog.Debug("pool task wakeup skipped: notifier does not support pool targeting",
+			"task_id", taskID, "pool", poolName)
+		return
+	}
+	notifier.NotifyPoolTaskAvailable(s.ResolveTaskWorkspaceID(ctx, task), poolName, taskID)
+}
+
+// poolRuntimeIDsForWakeup lists the runtimes whose empty-claim verdicts a pool
+// enqueue must invalidate: every runtime of the task's workspace that lives in
+// the task's pool. Occupancy/status are NOT filtered here — the wakeup is a
+// hint, and a runtime that cannot claim this task still benefits from having
+// any stale empty verdict dropped (its next poll re-checks the DB either way).
+func (s *TaskService) poolRuntimeIDsForWakeup(ctx context.Context, task db.AgentTaskQueue, poolName string) []string {
+	workspaceID := s.ResolveTaskWorkspaceID(ctx, task)
+	if workspaceID == "" {
+		return nil
+	}
+	wsUUID, err := util.ParseUUID(workspaceID)
+	if err != nil {
+		return nil
+	}
+	rows, err := s.Queries.ListAgentRuntimesWithOccupancy(ctx, wsUUID)
+	if err != nil {
+		// Best-effort: without the list no verdicts are bumped, so the wakeup
+		// alone drives a claim that may read a stale empty verdict. The TTL
+		// remains the safety net, matching a transient Redis failure on Bump.
+		slog.Warn("pool wakeup: list runtimes failed; skipping empty-claim invalidation",
+			"task_id", util.UUIDToString(task.ID), "pool", poolName, "error", err)
+		return nil
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		rowPool := row.Pool
+		if rowPool == "" {
+			rowPool = poolsched.DefaultPool
+		}
+		if rowPool != poolName {
+			continue
+		}
+		out = append(out, util.UUIDToString(row.ID))
+	}
+	return out
 }
 
 // notifyRuntimeMayHaveWork is the shared bump-before-wakeup primitive for both

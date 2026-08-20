@@ -81,6 +81,13 @@ type Task struct {
 	// RemoteMCPDaemonToken stays inside the daemon and authenticates the local
 	// broker's credential-resolution calls. It must never enter agent env/config.
 	RemoteMCPDaemonToken string `json:"remote_mcp_daemon_token,omitempty"`
+	// LeaseExpiresAt (W4, MULTICA_LEASE_V2) mirrors the server's claim-time
+	// execution-lease expiry. Presence is the negotiation signal: the daemon
+	// renews the lease every ~30s for the task's whole dispatched→running
+	// lifetime via POST /api/daemon/tasks/{id}/lease/extend. Empty on
+	// flag-off servers, which run the legacy timeout-only path — the daemon
+	// must NOT start a renewal loop then.
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
 	// WorkspaceContext mirrors workspace.context (the per-workspace system
 	// prompt set in Settings → General). Server populates this on every claim
 	// regardless of task kind so the daemon can inject `## Workspace Context`

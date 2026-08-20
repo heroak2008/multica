@@ -16,7 +16,7 @@ UPDATE agent_task_queue
 SET status = 'cancelled', completed_at = now()
 WHERE (runtime_id = ANY($1::uuid[]) OR agent_id = ANY($2::uuid[]))
   AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, plugin_execution_manifest_id, branch_name
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, plugin_execution_manifest_id, branch_name, runtime_selector, pool, lease_expires_at, lease_owner_runtime_id
 `
 
 type CancelAgentTasksByRuntimeOrAgentParams struct {
@@ -109,6 +109,10 @@ func (q *Queries) CancelAgentTasksByRuntimeOrAgent(ctx context.Context, arg Canc
 			&i.RegenerateQuickActionsFor,
 			&i.PluginExecutionManifestID,
 			&i.BranchName,
+			&i.RuntimeSelector,
+			&i.Pool,
+			&i.LeaseExpiresAt,
+			&i.LeaseOwnerRuntimeID,
 		); err != nil {
 			return nil, err
 		}
@@ -118,6 +122,47 @@ func (q *Queries) CancelAgentTasksByRuntimeOrAgent(ctx context.Context, arg Canc
 		return nil, err
 	}
 	return items, nil
+}
+
+const clearAgentRuntimeDraining = `-- name: ClearAgentRuntimeDraining :one
+UPDATE agent_runtime
+SET status = 'online', updated_at = now()
+WHERE id = $1 AND status = 'draining'
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
+`
+
+// Admin undrain (W3): hands a draining runtime back to the pool as 'online'.
+// If the row is genuinely dead the sweeper flips it to offline within one
+// stale window — setting 'online' unconditionally here keeps the query (and
+// the handler's idempotency story) simple. The status='draining' predicate
+// makes a concurrent undrain a no-op; the handler re-reads in that case.
+func (q *Queries) ClearAgentRuntimeDraining(ctx context.Context, id pgtype.UUID) (AgentRuntime, error) {
+	row := q.db.QueryRow(ctx, clearAgentRuntimeDraining, id)
+	var i AgentRuntime
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.DaemonID,
+		&i.Name,
+		&i.RuntimeMode,
+		&i.Provider,
+		&i.Status,
+		&i.DeviceInfo,
+		&i.Metadata,
+		&i.LastSeenAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OwnerID,
+		&i.LegacyDaemonID,
+		&i.Visibility,
+		&i.ProfileID,
+		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
+	)
+	return i, err
 }
 
 const countActiveAgentsByRuntime = `-- name: CountActiveAgentsByRuntime :one
@@ -237,7 +282,7 @@ WHERE status IN ('dispatched', 'running', 'waiting_local_directory')
   AND runtime_id IN (
     SELECT id FROM agent_runtime WHERE status = 'offline'
   )
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, plugin_execution_manifest_id, branch_name
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, plugin_execution_manifest_id, branch_name, runtime_selector, pool, lease_expires_at, lease_owner_runtime_id
 `
 
 // Marks dispatched/running/waiting_local_directory tasks as failed when
@@ -306,6 +351,10 @@ func (q *Queries) FailTasksForOfflineRuntimes(ctx context.Context) ([]AgentTaskQ
 			&i.RegenerateQuickActionsFor,
 			&i.PluginExecutionManifestID,
 			&i.BranchName,
+			&i.RuntimeSelector,
+			&i.Pool,
+			&i.LeaseExpiresAt,
+			&i.LeaseOwnerRuntimeID,
 		); err != nil {
 			return nil, err
 		}
@@ -318,7 +367,7 @@ func (q *Queries) FailTasksForOfflineRuntimes(ctx context.Context) ([]AgentTaskQ
 }
 
 const findLegacyRuntimesByDaemonID = `-- name: FindLegacyRuntimesByDaemonID :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE workspace_id = $1
   AND provider = $2
   AND LOWER(daemon_id) = LOWER($3)
@@ -372,6 +421,10 @@ func (q *Queries) FindLegacyRuntimesByDaemonID(ctx context.Context, arg FindLega
 			&i.Visibility,
 			&i.ProfileID,
 			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
 		); err != nil {
 			return nil, err
 		}
@@ -431,7 +484,7 @@ func (q *Queries) ForceOfflineRuntimesByIDs(ctx context.Context, runtimeIds []pg
 }
 
 const getAgentRuntime = `-- name: GetAgentRuntime :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE id = $1
 `
 
@@ -456,12 +509,16 @@ func (q *Queries) GetAgentRuntime(ctx context.Context, id pgtype.UUID) (AgentRun
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
 
 const getAgentRuntimeForWorkspace = `-- name: GetAgentRuntimeForWorkspace :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE id = $1 AND workspace_id = $2
 `
 
@@ -491,12 +548,16 @@ func (q *Queries) GetAgentRuntimeForWorkspace(ctx context.Context, arg GetAgentR
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
 
 const getAgentRuntimes = `-- name: GetAgentRuntimes :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE id = ANY($1::uuid[])
 `
 
@@ -532,6 +593,10 @@ func (q *Queries) GetAgentRuntimes(ctx context.Context, ids []pgtype.UUID) ([]Ag
 			&i.Visibility,
 			&i.ProfileID,
 			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
 		); err != nil {
 			return nil, err
 		}
@@ -574,7 +639,7 @@ func (q *Queries) IsAgentRuntimeEligibleForGC(ctx context.Context, arg IsAgentRu
 }
 
 const listAgentRuntimes = `-- name: ListAgentRuntimes :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE workspace_id = $1
 ORDER BY created_at ASC
 `
@@ -606,6 +671,10 @@ func (q *Queries) ListAgentRuntimes(ctx context.Context, workspaceID pgtype.UUID
 			&i.Visibility,
 			&i.ProfileID,
 			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
 		); err != nil {
 			return nil, err
 		}
@@ -618,7 +687,7 @@ func (q *Queries) ListAgentRuntimes(ctx context.Context, workspaceID pgtype.UUID
 }
 
 const listAgentRuntimesByOwner = `-- name: ListAgentRuntimesByOwner :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE workspace_id = $1 AND owner_id = $2
 ORDER BY created_at ASC
 `
@@ -655,6 +724,106 @@ func (q *Queries) ListAgentRuntimesByOwner(ctx context.Context, arg ListAgentRun
 			&i.Visibility,
 			&i.ProfileID,
 			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentRuntimesWithOccupancy = `-- name: ListAgentRuntimesWithOccupancy :many
+SELECT ar.id, ar.workspace_id, ar.daemon_id, ar.name, ar.runtime_mode, ar.provider, ar.status, ar.device_info, ar.metadata, ar.last_seen_at, ar.created_at, ar.updated_at, ar.owner_id, ar.legacy_daemon_id, ar.visibility, ar.profile_id, ar.custom_name, ar.pool, ar.labels, ar.capabilities, ar.max_concurrency,
+    COALESCE(occ.current_occupancy, 0)::bigint AS current_occupancy,
+    COALESCE(occ.current_occupancy, 0) >= ar.max_concurrency AS is_busy
+FROM agent_runtime ar
+LEFT JOIN (
+    SELECT runtime_id, count(*) AS current_occupancy
+    FROM agent_task_queue
+    WHERE status IN ('dispatched', 'running')
+    GROUP BY runtime_id
+) occ ON occ.runtime_id = ar.id
+WHERE ar.workspace_id = $1
+ORDER BY ar.created_at ASC
+`
+
+type ListAgentRuntimesWithOccupancyRow struct {
+	ID               pgtype.UUID        `json:"id"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	DaemonID         pgtype.Text        `json:"daemon_id"`
+	Name             string             `json:"name"`
+	RuntimeMode      string             `json:"runtime_mode"`
+	Provider         string             `json:"provider"`
+	Status           string             `json:"status"`
+	DeviceInfo       string             `json:"device_info"`
+	Metadata         []byte             `json:"metadata"`
+	LastSeenAt       pgtype.Timestamptz `json:"last_seen_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	OwnerID          pgtype.UUID        `json:"owner_id"`
+	LegacyDaemonID   pgtype.Text        `json:"legacy_daemon_id"`
+	Visibility       string             `json:"visibility"`
+	ProfileID        pgtype.UUID        `json:"profile_id"`
+	CustomName       pgtype.Text        `json:"custom_name"`
+	Pool             string             `json:"pool"`
+	Labels           []byte             `json:"labels"`
+	Capabilities     []byte             `json:"capabilities"`
+	MaxConcurrency   int32              `json:"max_concurrency"`
+	CurrentOccupancy int64              `json:"current_occupancy"`
+	IsBusy           bool               `json:"is_busy"`
+}
+
+// ListAgentRuntimes plus the read-side busy derivation (W3): 'busy' is never
+// persisted — a runtime is busy exactly when its occupancy reaches
+// max_concurrency. Occupancy counts dispatched + running tasks: a dispatched
+// task already holds a slot (the daemon is spinning it up) even though the
+// agent process may not have reported 'running' yet. Queued tasks bound to
+// the runtime do NOT count — they have not consumed a slot.
+//
+// W5's matcher consumes this as the effective state: schedulable means
+// status='online' AND NOT is_busy (draining rows also surface here so the
+// matcher can reject them explicitly). ListAgentRuntimes stays untouched for
+// existing callers.
+func (q *Queries) ListAgentRuntimesWithOccupancy(ctx context.Context, workspaceID pgtype.UUID) ([]ListAgentRuntimesWithOccupancyRow, error) {
+	rows, err := q.db.Query(ctx, listAgentRuntimesWithOccupancy, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentRuntimesWithOccupancyRow{}
+	for rows.Next() {
+		var i ListAgentRuntimesWithOccupancyRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.DaemonID,
+			&i.Name,
+			&i.RuntimeMode,
+			&i.Provider,
+			&i.Status,
+			&i.DeviceInfo,
+			&i.Metadata,
+			&i.LastSeenAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.OwnerID,
+			&i.LegacyDaemonID,
+			&i.Visibility,
+			&i.ProfileID,
+			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
+			&i.CurrentOccupancy,
+			&i.IsBusy,
 		); err != nil {
 			return nil, err
 		}
@@ -756,7 +925,7 @@ func (q *Queries) ListStaleOfflineRuntimeGCCandidates(ctx context.Context, arg L
 }
 
 const lockAgentRuntime = `-- name: LockAgentRuntime :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency FROM agent_runtime
 WHERE id = $1
 FOR UPDATE
 `
@@ -795,6 +964,10 @@ func (q *Queries) LockAgentRuntime(ctx context.Context, id pgtype.UUID) (AgentRu
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -863,14 +1036,21 @@ func (q *Queries) LockWorkspaceForRuntimeMerge(ctx context.Context, runtimeIds [
 
 const markAgentRuntimeOnline = `-- name: MarkAgentRuntimeOnline :one
 UPDATE agent_runtime
-SET status = 'online', last_seen_at = now(), updated_at = now()
+SET status = CASE WHEN status = 'draining' THEN 'draining' ELSE 'online' END,
+    last_seen_at = now(), updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
 `
 
 // Used on the offline→online transition (and on first heartbeat after
 // registration). Writes status, last_seen_at, and updated_at because the
 // status flip is a real state change and we want updated_at to reflect it.
+//
+// Drain guard (W3): a runtime in 'draining' only gets its liveness
+// refreshed — the heartbeat path must never flip it back to 'online'; only
+// the undrain admin API may do that. This is also the recovery path for a
+// draining runtime the sweeper marked offline: the next beat lands here and
+// the row stays draining.
 func (q *Queries) MarkAgentRuntimeOnline(ctx context.Context, id pgtype.UUID) (AgentRuntime, error) {
 	row := q.db.QueryRow(ctx, markAgentRuntimeOnline, id)
 	var i AgentRuntime
@@ -892,6 +1072,10 @@ func (q *Queries) MarkAgentRuntimeOnline(ctx context.Context, id pgtype.UUID) (A
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -1088,6 +1272,48 @@ func (q *Queries) SelectStaleOnlineRuntimes(ctx context.Context, staleSeconds fl
 	return items, nil
 }
 
+const setAgentRuntimeDraining = `-- name: SetAgentRuntimeDraining :one
+UPDATE agent_runtime
+SET status = 'draining', updated_at = now()
+WHERE id = $1 AND status != 'draining'
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
+`
+
+// Admin drain (W3): the runtime finishes its in-flight tasks but must not be
+// selected for new work. Both 'online' and 'offline' may enter draining —
+// an offline runtime that is drained stays draining when its heartbeat
+// returns (MarkAgentRuntimeOnline guards the flip). 'draining' itself is
+// excluded so a concurrent double-drain updates at most one row; the handler
+// treats "no row" as "already drained" and re-reads.
+func (q *Queries) SetAgentRuntimeDraining(ctx context.Context, id pgtype.UUID) (AgentRuntime, error) {
+	row := q.db.QueryRow(ctx, setAgentRuntimeDraining, id)
+	var i AgentRuntime
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.DaemonID,
+		&i.Name,
+		&i.RuntimeMode,
+		&i.Provider,
+		&i.Status,
+		&i.DeviceInfo,
+		&i.Metadata,
+		&i.LastSeenAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OwnerID,
+		&i.LegacyDaemonID,
+		&i.Visibility,
+		&i.ProfileID,
+		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
+	)
+	return i, err
+}
+
 const setAgentRuntimeOffline = `-- name: SetAgentRuntimeOffline :exec
 UPDATE agent_runtime
 SET status = 'offline', updated_at = now()
@@ -1267,7 +1493,7 @@ const updateAgentRuntimeCustomName = `-- name: UpdateAgentRuntimeCustomName :one
 UPDATE agent_runtime
 SET custom_name = $1, updated_at = now()
 WHERE id = $2
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
 `
 
 type UpdateAgentRuntimeCustomNameParams struct {
@@ -1301,6 +1527,10 @@ func (q *Queries) UpdateAgentRuntimeCustomName(ctx context.Context, arg UpdateAg
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -1311,7 +1541,7 @@ SET custom_name = $1, updated_at = now()
 WHERE workspace_id = $2
   AND daemon_id = $3
   AND ($4::uuid IS NULL OR owner_id = $4)
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
 `
 
 type UpdateAgentRuntimeCustomNameByDaemonParams struct {
@@ -1359,6 +1589,10 @@ func (q *Queries) UpdateAgentRuntimeCustomNameByDaemon(ctx context.Context, arg 
 			&i.Visibility,
 			&i.ProfileID,
 			&i.CustomName,
+			&i.Pool,
+			&i.Labels,
+			&i.Capabilities,
+			&i.MaxConcurrency,
 		); err != nil {
 			return nil, err
 		}
@@ -1370,11 +1604,45 @@ func (q *Queries) UpdateAgentRuntimeCustomNameByDaemon(ctx context.Context, arg 
 	return items, nil
 }
 
+const updateAgentRuntimePoolInfo = `-- name: UpdateAgentRuntimePoolInfo :execrows
+UPDATE agent_runtime
+SET pool = $1,
+    labels = $2,
+    capabilities = $3,
+    updated_at = now()
+WHERE id = $4
+`
+
+type UpdateAgentRuntimePoolInfoParams struct {
+	Pool         string      `json:"pool"`
+	Labels       []byte      `json:"labels"`
+	Capabilities []byte      `json:"capabilities"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+// Persists the daemon-advertised pool/labels/capabilities triple (W2). The
+// heartbeat path only calls this when the advertised values differ from the
+// stored row, so an unchanged heartbeat costs zero extra DB writes. Unlike
+// TouchAgentRuntimeLastSeen this DOES bump updated_at: a pool-info change is
+// a real state change, and it fires at most once per actual change.
+func (q *Queries) UpdateAgentRuntimePoolInfo(ctx context.Context, arg UpdateAgentRuntimePoolInfoParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateAgentRuntimePoolInfo,
+		arg.Pool,
+		arg.Labels,
+		arg.Capabilities,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateAgentRuntimeVisibility = `-- name: UpdateAgentRuntimeVisibility :one
 UPDATE agent_runtime
 SET visibility = $1, updated_at = now()
 WHERE id = $2
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency
 `
 
 type UpdateAgentRuntimeVisibilityParams struct {
@@ -1407,6 +1675,10 @@ func (q *Queries) UpdateAgentRuntimeVisibility(ctx context.Context, arg UpdateAg
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -1422,31 +1694,43 @@ INSERT INTO agent_runtime (
     device_info,
     metadata,
     owner_id,
-    last_seen_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+    last_seen_at,
+    pool,
+    labels,
+    capabilities
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11, $12)
 ON CONFLICT (workspace_id, daemon_id, provider) WHERE profile_id IS NULL
 DO UPDATE SET
     name = EXCLUDED.name,
     runtime_mode = EXCLUDED.runtime_mode,
-    status = EXCLUDED.status,
+    -- A draining runtime stays draining across re-registration (W3): the
+    -- daemon has no say in the drain state, so the register upsert refreshes
+    -- liveness but never clears an operator-set drain.
+    status = CASE WHEN agent_runtime.status = 'draining' THEN 'draining' ELSE EXCLUDED.status END,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
+    pool = EXCLUDED.pool,
+    labels = EXCLUDED.labels,
+    capabilities = EXCLUDED.capabilities,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, (xmax = 0) AS inserted
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency, (xmax = 0) AS inserted
 `
 
 type UpsertAgentRuntimeParams struct {
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	DaemonID    pgtype.Text `json:"daemon_id"`
-	Name        string      `json:"name"`
-	RuntimeMode string      `json:"runtime_mode"`
-	Provider    string      `json:"provider"`
-	Status      string      `json:"status"`
-	DeviceInfo  string      `json:"device_info"`
-	Metadata    []byte      `json:"metadata"`
-	OwnerID     pgtype.UUID `json:"owner_id"`
+	WorkspaceID  pgtype.UUID `json:"workspace_id"`
+	DaemonID     pgtype.Text `json:"daemon_id"`
+	Name         string      `json:"name"`
+	RuntimeMode  string      `json:"runtime_mode"`
+	Provider     string      `json:"provider"`
+	Status       string      `json:"status"`
+	DeviceInfo   string      `json:"device_info"`
+	Metadata     []byte      `json:"metadata"`
+	OwnerID      pgtype.UUID `json:"owner_id"`
+	Pool         string      `json:"pool"`
+	Labels       []byte      `json:"labels"`
+	Capabilities []byte      `json:"capabilities"`
 }
 
 type UpsertAgentRuntimeRow struct {
@@ -1467,12 +1751,21 @@ type UpsertAgentRuntimeRow struct {
 	Visibility     string             `json:"visibility"`
 	ProfileID      pgtype.UUID        `json:"profile_id"`
 	CustomName     pgtype.Text        `json:"custom_name"`
+	Pool           string             `json:"pool"`
+	Labels         []byte             `json:"labels"`
+	Capabilities   []byte             `json:"capabilities"`
+	MaxConcurrency int32              `json:"max_concurrency"`
 	Inserted       bool               `json:"inserted"`
 }
 
 // (xmax = 0) AS inserted distinguishes a fresh insert (true) from an upsert
 // that updated an existing row (false). Analytics reads this to fire
 // runtime_registered/runtime_ready only on first-time registration.
+//
+// pool/labels/capabilities carry the daemon's W2 pool-scheduling identity.
+// The handler normalizes absent fields to the column defaults ('default',
+// '{}', '{}') before calling, so an old daemon that never sends them always
+// lands on the defaults.
 // Built-in runtimes carry no profile_id. The arbiter is the partial unique
 // index from migration 121 (WHERE profile_id IS NULL); the predicate must be
 // spelled out so Postgres selects that partial index, not the custom-runtime
@@ -1488,6 +1781,9 @@ func (q *Queries) UpsertAgentRuntime(ctx context.Context, arg UpsertAgentRuntime
 		arg.DeviceInfo,
 		arg.Metadata,
 		arg.OwnerID,
+		arg.Pool,
+		arg.Labels,
+		arg.Capabilities,
 	)
 	var i UpsertAgentRuntimeRow
 	err := row.Scan(
@@ -1508,6 +1804,10 @@ func (q *Queries) UpsertAgentRuntime(ctx context.Context, arg UpsertAgentRuntime
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 		&i.Inserted,
 	)
 	return i, err
@@ -1525,33 +1825,44 @@ INSERT INTO agent_runtime (
     metadata,
     owner_id,
     profile_id,
-    last_seen_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+    last_seen_at,
+    pool,
+    labels,
+    capabilities
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13)
 ON CONFLICT (workspace_id, daemon_id, profile_id) WHERE profile_id IS NOT NULL
 DO UPDATE SET
     name = EXCLUDED.name,
     runtime_mode = EXCLUDED.runtime_mode,
     provider = EXCLUDED.provider,
-    status = EXCLUDED.status,
+    -- Same drain guard as UpsertAgentRuntime (W3): re-registration must not
+    -- overwrite an operator-set 'draining'.
+    status = CASE WHEN agent_runtime.status = 'draining' THEN 'draining' ELSE EXCLUDED.status END,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
+    pool = EXCLUDED.pool,
+    labels = EXCLUDED.labels,
+    capabilities = EXCLUDED.capabilities,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, (xmax = 0) AS inserted
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, pool, labels, capabilities, max_concurrency, (xmax = 0) AS inserted
 `
 
 type UpsertAgentRuntimeWithProfileParams struct {
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	DaemonID    pgtype.Text `json:"daemon_id"`
-	Name        string      `json:"name"`
-	RuntimeMode string      `json:"runtime_mode"`
-	Provider    string      `json:"provider"`
-	Status      string      `json:"status"`
-	DeviceInfo  string      `json:"device_info"`
-	Metadata    []byte      `json:"metadata"`
-	OwnerID     pgtype.UUID `json:"owner_id"`
-	ProfileID   pgtype.UUID `json:"profile_id"`
+	WorkspaceID  pgtype.UUID `json:"workspace_id"`
+	DaemonID     pgtype.Text `json:"daemon_id"`
+	Name         string      `json:"name"`
+	RuntimeMode  string      `json:"runtime_mode"`
+	Provider     string      `json:"provider"`
+	Status       string      `json:"status"`
+	DeviceInfo   string      `json:"device_info"`
+	Metadata     []byte      `json:"metadata"`
+	OwnerID      pgtype.UUID `json:"owner_id"`
+	ProfileID    pgtype.UUID `json:"profile_id"`
+	Pool         string      `json:"pool"`
+	Labels       []byte      `json:"labels"`
+	Capabilities []byte      `json:"capabilities"`
 }
 
 type UpsertAgentRuntimeWithProfileRow struct {
@@ -1572,6 +1883,10 @@ type UpsertAgentRuntimeWithProfileRow struct {
 	Visibility     string             `json:"visibility"`
 	ProfileID      pgtype.UUID        `json:"profile_id"`
 	CustomName     pgtype.Text        `json:"custom_name"`
+	Pool           string             `json:"pool"`
+	Labels         []byte             `json:"labels"`
+	Capabilities   []byte             `json:"capabilities"`
+	MaxConcurrency int32              `json:"max_concurrency"`
 	Inserted       bool               `json:"inserted"`
 }
 
@@ -1594,6 +1909,9 @@ func (q *Queries) UpsertAgentRuntimeWithProfile(ctx context.Context, arg UpsertA
 		arg.Metadata,
 		arg.OwnerID,
 		arg.ProfileID,
+		arg.Pool,
+		arg.Labels,
+		arg.Capabilities,
 	)
 	var i UpsertAgentRuntimeWithProfileRow
 	err := row.Scan(
@@ -1614,6 +1932,10 @@ func (q *Queries) UpsertAgentRuntimeWithProfile(ctx context.Context, arg UpsertA
 		&i.Visibility,
 		&i.ProfileID,
 		&i.CustomName,
+		&i.Pool,
+		&i.Labels,
+		&i.Capabilities,
+		&i.MaxConcurrency,
 		&i.Inserted,
 	)
 	return i, err
