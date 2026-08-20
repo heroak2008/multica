@@ -53,8 +53,13 @@ import { CloudRuntimeDialog } from "./cloud-runtime-dialog";
 import { ProviderLogo } from "./provider-logo";
 import { buildWorkloadIndex, RuntimeList } from "./runtime-list";
 import { pendingRuntimeFromProfile } from "./pending-runtime";
-import { buildRuntimeMachines, type RuntimeMachine } from "./runtime-machines";
-import { HealthDot, HealthIcon, useHealthLabel } from "./shared";
+import {
+  buildRuntimeMachines,
+  groupMachinesByPool,
+  type RuntimeMachine,
+} from "./runtime-machines";
+import { PoolBadge } from "./pool-badge";
+import { HealthDot, HealthIcon, useHealthLabel, MachineOccupancyLabel } from "./shared";
 import { useT, useTimeAgo } from "../../i18n";
 import { daemonRuntimesDocsHref } from "./runtime-docs";
 
@@ -440,13 +445,38 @@ function MachineList({
     );
   }
 
+  // W9: group machines by scheduling pool. A workspace with only the
+  // implicit default pool renders exactly one group whose header is
+  // suppressed — the grouping must not add visual noise to the common case.
+  const groups = groupMachinesByPool(machines);
+  const hasNamedPool = groups.some((group) => !group.isDefault);
+
   return (
-    <div className="overflow-hidden rounded-lg border bg-card">
-      <div className="divide-y">
-        {machines.map((machine) => (
-          <MachineRow key={machine.id} machine={machine} />
-        ))}
-      </div>
+    <div className="space-y-6">
+      {groups.map((group) => (
+        <section key={group.pool}>
+          {hasNamedPool && (
+            <div className="mb-3 flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-body font-semibold">
+                {group.isDefault
+                  ? t(($) => $.list.pool_group_default)
+                  : t(($) => $.list.pool_group, {
+                      pool: group.pool,
+                      count: group.machines.length,
+                    })}
+              </h2>
+              <PoolBadge pool={group.pool} showDefault />
+            </div>
+          )}
+          <div className="overflow-hidden rounded-lg border bg-card">
+            <div className="divide-y">
+              {group.machines.map((machine) => (
+                <MachineRow key={machine.id} machine={machine} />
+              ))}
+            </div>
+          </div>
+        </section>
+      ))}
     </div>
   );
 }
@@ -497,7 +527,12 @@ function MachineRow({ machine }: { machine: RuntimeMachine }) {
             count: machine.runtimes.length,
           })}
         </span>
-        <ProviderIconStack providers={machine.providerNames} />
+        <span className="flex min-w-0 items-center gap-1">
+          <ProviderIconStack providers={machine.providerNames} />
+          {machine.pools.map((pool) => (
+            <PoolBadge key={pool} pool={pool} />
+          ))}
+        </span>
       </span>
       <span className="hidden w-36 shrink-0 text-caption text-muted-foreground xl:block">
         {busyCount > 0
@@ -507,6 +542,11 @@ function MachineRow({ machine }: { machine: RuntimeMachine }) {
             })
           : t(($) => $.machine.metrics.workload_idle)}
       </span>
+      {machine.occupancy && (
+        <span className="hidden w-32 shrink-0 text-caption text-muted-foreground 2xl:block">
+          <MachineOccupancyLabel occupancy={machine.occupancy} />
+        </span>
+      )}
       <span className="hidden w-28 shrink-0 text-right text-caption text-muted-foreground lg:block">
         {machine.lastSeenAt ? timeAgo(machine.lastSeenAt) : "—"}
       </span>

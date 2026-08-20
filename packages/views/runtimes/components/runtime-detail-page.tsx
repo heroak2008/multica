@@ -26,7 +26,12 @@ import { RenameMachineDialog } from "./rename-machine-dialog";
 import { RuntimeProfilesDialog } from "./runtime-profiles-dialog";
 import { pendingRuntimesForProfiles } from "./pending-runtime";
 import { MachineCliSection } from "./machine-cli-section";
-import { HealthIcon, useHealthLabel } from "./shared";
+import { PoolBadge } from "./pool-badge";
+import {
+  HealthIcon,
+  MachineOccupancyLabel,
+  useHealthLabel,
+} from "./shared";
 import { useT, useTimeAgo } from "../../i18n";
 
 export interface RuntimeDetailPageProps {
@@ -241,6 +246,9 @@ export function RuntimeDetailPage({
                       {t(($) => $.machine.this_machine)}
                     </span>
                   )}
+                  {machine.pools.map((pool) => (
+                    <PoolBadge key={pool} pool={pool} />
+                  ))}
                 </div>
                 {machine.subtitle && (
                   <p className="mt-1 text-body text-muted-foreground">
@@ -261,6 +269,7 @@ export function RuntimeDetailPage({
                         })
                       : t(($) => $.machine.metrics.workload_idle)}
                   </span>
+                  <MachineOccupancyLabel occupancy={machine.occupancy} />
                   <MachineCliSection
                     machine={machine}
                     currentUserId={currentUserId}

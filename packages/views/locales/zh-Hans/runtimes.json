@@ -69,6 +69,9 @@
       "workload_value_idle": "空闲",
       "workload_idle": "全部空闲",
       "workload_hint": "{{running}} 个运行中 · {{queued}} 个排队中",
+      "occupancy_hint": "{{current}}/{{max}} 个槽位使用中",
+      "occupancy_hint_no_ceiling": "{{current}} 个槽位使用中",
+      "occupancy_full": "已满",
       "cli": "CLI",
       "cloud_worker": "云端 worker",
       "local_daemon": "本地守护进程"
@@ -91,6 +94,10 @@
     "online": {
       "label": "在线",
       "description": "最近 45 秒内收到心跳。可以派发 task。"
+    },
+    "draining": {
+      "label": "排空中",
+      "description": "正在完成存量任务，不再接收新任务。准备好后可恢复（undrain）。"
     },
     "recently_lost": {
       "label": "最近失联",
@@ -137,6 +144,30 @@
     },
     "visibility_toast_updated": "可见性已设为\"{{visibility}}\"",
     "visibility_toast_failed": "更新可见性失败",
+    "pool": {
+      "title": "资源池",
+      "name": "资源池",
+      "default_name": "默认",
+      "no_labels": "未上报调度标签",
+      "labels": "标签",
+      "tools": "工具",
+      "tool_version_unknown": "已安装",
+      "no_tools": "未上报工具",
+      "actions": "动作",
+      "no_actions": "未上报动作",
+      "concurrency": "并发",
+      "concurrency_value": "执行中 {{current}} / {{max}}",
+      "concurrency_unknown": "暂无执行中计数",
+      "concurrency_max_unknown": "执行中 {{current}} · 上限未知",
+      "drain_button": "排空",
+      "undrain_button": "恢复接收",
+      "drain_pending": "排空中…",
+      "undrain_pending": "恢复中…",
+      "drain_permission_hint": "仅运行时所有者和工作区管理员可以排空该运行时",
+      "drain_toast_failed": "排空运行时失败",
+      "undrain_toast_failed": "恢复运行时失败",
+      "badge_aria": "资源池：{{pool}}"
+    },
     "delete_dialog": {
       "self_heal_notice": "该运行时由正在运行的本地守护进程托管。删除会成功，但守护进程会在数秒内重新注册一个新的运行时——若想彻底移除，请先停止守护进程。",
       "profile_backed_notice": "该运行时来自自定义运行时配置。删除它只会移除当前运行时实例；只要配置仍存在，运行中的守护进程就可以再次注册它。若要彻底移除，请在“自定义运行时”中删除对应配置。",
@@ -298,6 +329,11 @@
     "delete_profile_action": "从工作区删除",
     "delete_permission_hint": "只有运行时所有者和工作区管理员可以删除这个运行时",
     "delete_admin_hint": "只有运行时所有者和工作区管理员可以删除运行时。",
+    "pool_group_default": "默认资源池",
+    "pool_group_other": "资源池「{{pool}}」· {{count}} 个运行时",
+    "pool_badge_aria": "资源池：{{pool}}",
+    "occupancy_suffix": "{{current}}/{{max}} 个槽位",
+    "occupancy_suffix_no_ceiling": "{{current}} 个槽位",
     "badge_builtin": "内置",
     "badge_custom": "自定义",
     "badge_registering": "注册中",

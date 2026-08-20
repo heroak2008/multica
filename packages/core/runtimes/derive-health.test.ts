@@ -32,6 +32,34 @@ describe("deriveRuntimeHealth", () => {
     ).toBe("online");
   });
 
+  it("returns draining when status is draining (regardless of last_seen_at)", () => {
+    // Draining is a live operator-set state: the daemon still heartbeats, so
+    // a fresh last_seen_at must not read as "online", and a stale one must
+    // not be bucketed as an offline flavor — the sweeper never rewrites the
+    // persisted draining status.
+    expect(
+      deriveRuntimeHealth(
+        makeRuntime({
+          status: "draining",
+          last_seen_at: new Date(FIXED_NOW - 10_000).toISOString(),
+        }),
+        FIXED_NOW,
+      ),
+    ).toBe("draining");
+    expect(
+      deriveRuntimeHealth(makeRuntime({ status: "draining", last_seen_at: null }), FIXED_NOW),
+    ).toBe("draining");
+    expect(
+      deriveRuntimeHealth(
+        makeRuntime({
+          status: "draining",
+          last_seen_at: new Date(FIXED_NOW - 60 * 60_000).toISOString(),
+        }),
+        FIXED_NOW,
+      ),
+    ).toBe("draining");
+  });
+
   it("returns recently_lost when offline less than 5 minutes", () => {
     expect(
       deriveRuntimeHealth(

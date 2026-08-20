@@ -87,6 +87,15 @@ vi.mock("@multica/core/runtimes", () => ({
     isPending: false,
     mutateAsync: (...args: unknown[]) => mockDeleteRuntimeProfile(...args),
   }),
+  // PoolSection (W9) reads pool metadata through these helpers; the
+  // empty-pool fixture exercises the "default" branch everywhere.
+  DEFAULT_RUNTIME_POOL: "default",
+  runtimePoolOrDefault: (rt: { pool?: string }) =>
+    rt?.pool?.trim() || "default",
+  runtimeLabelEntries: () => [],
+  runtimeToolEntries: () => [],
+  runtimeActionEntries: () => [],
+  runtimeOccupancy: () => ({ known: false, current: 0 }),
 }));
 
 vi.mock("@multica/core/agents", () => ({
@@ -117,6 +126,10 @@ vi.mock("@multica/core/runtimes/mutations", () => ({
     isPending: false,
     mutateAsync: vi.fn(),
   }),
+  // RuntimeDetail renders the W9 PoolSection, whose drain/undrain hooks must
+  // exist on this mock even though these tests never click them.
+  useDrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
+  useUndrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 // Stubbing ProviderLogo / UsageSection avoids dragging in chart libs and

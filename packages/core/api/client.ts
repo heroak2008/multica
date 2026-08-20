@@ -289,6 +289,9 @@ import {
   RuntimeUsageByAgentListSchema,
   RuntimeUsageByHourListSchema,
   RuntimeUsageListSchema,
+  AgentRuntimeSchema,
+  AgentRuntimeListSchema,
+  EMPTY_AGENT_RUNTIME,
   SearchIssuesResponseSchema,
   SearchProjectsResponseSchema,
   SquadSchema,
@@ -1449,8 +1452,35 @@ export class ApiClient {
     // workspace_id alone is not enough: the server resolves the workspace from
     // the slug header first, so a caller listing another workspace's runtimes
     // must override the header too.
-    return this.fetch(`/api/runtimes?${search}`, {
+    const raw = await this.fetch<unknown>(`/api/runtimes?${search}`, {
       headers: workspaceHeader(workspaceSlug),
+    });
+    return parseWithFallback(raw, AgentRuntimeListSchema, [], {
+      endpoint: "GET /api/runtimes",
+    });
+  }
+
+  // Drain (W3/W9): the runtime finishes in-flight tasks but the scheduler
+  // stops giving it new work. Idempotent — repeating on a draining runtime
+  // is a 200 no-op. Owner-or-admin gated server-side (canEditRuntime).
+  async drainRuntime(runtimeId: string): Promise<AgentRuntime> {
+    const raw = await this.fetch<unknown>(`/api/runtimes/${runtimeId}/drain`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, AgentRuntimeSchema, EMPTY_AGENT_RUNTIME, {
+      endpoint: "POST /api/runtimes/:id/drain",
+    });
+  }
+
+  // Undrain (W3/W9): hands a draining runtime back to the pool. The server
+  // lands it on 'online'; its sweeper corrects a genuinely dead daemon to
+  // 'offline' within one stale window. Idempotent.
+  async undrainRuntime(runtimeId: string): Promise<AgentRuntime> {
+    const raw = await this.fetch<unknown>(`/api/runtimes/${runtimeId}/undrain`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, AgentRuntimeSchema, EMPTY_AGENT_RUNTIME, {
+      endpoint: "POST /api/runtimes/:id/undrain",
     });
   }
 

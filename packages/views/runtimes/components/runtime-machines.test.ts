@@ -3,6 +3,7 @@ import type { AgentRuntime } from "@multica/core/types";
 import {
   buildRuntimeMachines,
   filterRuntimeMachines,
+  groupMachinesByPool,
   runtimeMachineCounts,
   runtimeRowLabel,
   sharedCustomName,
@@ -357,6 +358,143 @@ describe("runtime machine grouping", () => {
       subtitle: "Cloud worker",
       section: "cloud",
     });
+  });
+});
+
+// W9: machine pool aggregation drives both the list's pool grouping and the
+// per-machine pool badges. The grouping matrix itself (ordering, default
+// suppression) is covered below; these cases pin what a machine carries.
+describe("runtime machine pools (W9)", () => {
+  it("collects distinct non-default pools from the machine's runtimes", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({ id: "rt-a", daemon_id: "daemon-1", pool: "gpu" }),
+        makeRuntime({ id: "rt-b", daemon_id: "daemon-1", pool: "gpu" }),
+        makeRuntime({ id: "rt-c", daemon_id: "daemon-1", pool: "windows" }),
+      ],
+      { now: NOW },
+    );
+
+    expect(machines[0]?.pools).toEqual(["gpu", "windows"]);
+  });
+
+  it("treats pre-W9 runtimes (no pool field) as the default and hides the pool set", () => {
+    const machines = buildRuntimeMachines(
+      [makeRuntime({ daemon_id: "daemon-1" })],
+      { now: NOW },
+    );
+
+    // Empty, not ["default"]: the default pool is the unmarked baseline and
+    // must not earn a badge or split the list into groups.
+    expect(machines[0]?.pools).toEqual([]);
+  });
+
+  it("groups machines by pool with the default pool first", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({ id: "rt-gpu", daemon_id: "daemon-gpu", pool: "gpu" }),
+        makeRuntime({ id: "rt-win", daemon_id: "daemon-win", pool: "windows" }),
+        makeRuntime({ id: "rt-legacy", daemon_id: "daemon-legacy" }),
+      ],
+      { now: NOW },
+    );
+
+    const groups = groupMachinesByPool(machines);
+    expect(groups.map((g) => g.pool)).toEqual(["default", "gpu", "windows"]);
+    expect(groups[0]?.isDefault).toBe(true);
+    expect(groups[0]?.machines.map((m) => m.id)).toEqual(["local:daemon-legacy"]);
+    expect(groups[1]?.machines.map((m) => m.id)).toEqual(["local:daemon-gpu"]);
+  });
+
+  it("keeps a single all-default workspace in one group so the page shows no headers", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({ id: "rt-a", daemon_id: "daemon-a" }),
+        makeRuntime({ id: "rt-b", daemon_id: "daemon-b" }),
+      ],
+      { now: NOW },
+    );
+
+    const groups = groupMachinesByPool(machines);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.isDefault).toBe(true);
+    expect(groups[0]?.machines).toHaveLength(2);
+  });
+
+  it("lists a machine under every pool its runtimes span", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({ id: "rt-a", daemon_id: "daemon-1", pool: "gpu" }),
+        makeRuntime({ id: "rt-b", daemon_id: "daemon-1", pool: "ci" }),
+      ],
+      { now: NOW },
+    );
+
+    const groups = groupMachinesByPool(machines);
+    expect(groups.map((g) => g.pool)).toEqual(["ci", "gpu"]);
+    for (const group of groups) {
+      expect(group.machines.map((m) => m.id)).toEqual(["local:daemon-1"]);
+    }
+  });
+});
+
+// W9: the scheduler's occupancy (dispatched+running vs the enforced
+// ceiling) is aggregated per machine for the list and machine header
+// readouts. "No backend figure" must stay null, never 0/0.
+describe("runtime machine occupancy (W9)", () => {
+  it("sums occupancy and ceilings across the machine's runtimes", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({
+          id: "rt-a",
+          daemon_id: "daemon-1",
+          current_occupancy: 2,
+          max_concurrency: 4,
+        }),
+        makeRuntime({
+          id: "rt-b",
+          daemon_id: "daemon-1",
+          current_occupancy: 1,
+          max_concurrency: 2,
+        }),
+      ],
+      { now: NOW },
+    );
+
+    expect(machines[0]?.occupancy).toEqual({ current: 3, max: 6 });
+  });
+
+  it("reports occupancy without a ceiling for pre-W1 runtimes", () => {
+    const machines = buildRuntimeMachines(
+      [makeRuntime({ current_occupancy: 3 })],
+      { now: NOW },
+    );
+
+    // max_concurrency absent: the slot count is known, the ceiling is not.
+    expect(machines[0]?.occupancy).toEqual({ current: 3, max: 0 });
+  });
+
+  it("stays null when the backend reported no occupancy at all", () => {
+    const machines = buildRuntimeMachines(
+      [
+        makeRuntime({
+          current_occupancy: null,
+          max_concurrency: 2,
+        }),
+      ],
+      { now: NOW },
+    );
+
+    expect(machines[0]?.occupancy).toBeNull();
+  });
+
+  it("keeps the placeholder machine occupancy-free", () => {
+    const machines = buildRuntimeMachines([], {
+      now: NOW,
+      ensureLocalMachine: true,
+    });
+
+    expect(machines[0]?.occupancy).toBeNull();
   });
 });
 

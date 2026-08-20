@@ -42,6 +42,7 @@ import { AppLink, useNavigation } from "../../navigation";
 import { availabilityConfig, workloadConfig } from "../../agents/presence";
 import { HealthBadge } from "./shared";
 import { ProviderLogo } from "./provider-logo";
+import { PoolSection } from "./pool-section";
 import { UsageSection } from "./usage-section";
 import { DeleteRuntimeDialog } from "./delete-runtime-dialog";
 import { DeleteRuntimeProfileDialog } from "./delete-runtime-profile-dialog";
@@ -196,12 +197,17 @@ export function RuntimeDetail({
             <UsageSection runtime={runtime} />
           </div>
 
-          {/* Right rail: serving agents + diagnostics */}
+          {/* Right rail: serving agents + pool scheduling + diagnostics */}
           <div className="space-y-4">
             <ServingAgentsCard
               agents={servingAgents}
               presenceMap={presenceMap}
               agentHref={(id) => paths.agentDetail(id)}
+            />
+            <PoolSection
+              runtime={runtime}
+              wsId={wsId}
+              canDrain={!!canEditRuntime}
             />
             <DiagnosticsCard
               runtime={runtime}

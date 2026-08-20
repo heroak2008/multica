@@ -4,6 +4,34 @@ import type { RuntimeHealth } from "@multica/core/runtimes";
 import { ProviderLogo } from "./provider-logo";
 import { useT } from "../../i18n";
 
+// Machine-level scheduling occupancy readout (W9): "2/4 slots in use".
+// Renders nothing when the backend reported no occupancy (pre-W9 backend or
+// the owner=me list read) — a missing figure must not masquerade as 0/0.
+export function MachineOccupancyLabel({
+  occupancy,
+}: {
+  occupancy: { current: number; max: number } | null;
+}) {
+  const { t } = useT("runtimes");
+  if (!occupancy) return null;
+  const full = occupancy.max > 0 && occupancy.current >= occupancy.max;
+  return (
+    <span
+      className={full ? "font-medium text-warning" : undefined}
+      title={full ? t(($) => $.machine.metrics.occupancy_full) : undefined}
+    >
+      {occupancy.max > 0
+        ? t(($) => $.machine.metrics.occupancy_hint, {
+            current: occupancy.current,
+            max: occupancy.max,
+          })
+        : t(($) => $.machine.metrics.occupancy_hint_no_ceiling, {
+            current: occupancy.current,
+          })}
+    </span>
+  );
+}
+
 export function RuntimeModeIcon({ mode }: { mode: string }) {
   return mode === "cloud" ? (
     <Cloud className="h-3.5 w-3.5" />
@@ -31,6 +59,7 @@ export function ProviderChip({ provider }: { provider: string }) {
 // Labels flow through useT — see useHealthLabel below.
 const HEALTH_VISUAL: Record<RuntimeHealth, { dot: string; tone: string }> = {
   online: { dot: "bg-success", tone: "bg-success/10 text-success" },
+  draining: { dot: "bg-warning", tone: "bg-warning/10 text-warning" },
   recently_lost: { dot: "bg-warning", tone: "bg-warning/10 text-warning" },
   offline: { dot: "bg-muted-foreground/40", tone: "bg-muted text-muted-foreground" },
   about_to_gc: { dot: "bg-destructive", tone: "bg-destructive/10 text-destructive" },
@@ -63,6 +92,7 @@ export function HealthDot({
 // hover-card runtime row, runtime list health column).
 //
 //   online        → Wifi (full bars, success)
+//   draining      → WifiHigh (fewer bars, warning) — alive, refusing new work
 //   recently_lost → WifiHigh (fewer bars, warning) — transient hiccup
 //   offline       → WifiOff (slashed, muted) — long unreachable
 //   about_to_gc   → WifiOff (slashed, destructive) — sweeper coming
@@ -71,6 +101,7 @@ const HEALTH_ICON: Record<
   { Icon: typeof Wifi; tone: string }
 > = {
   online: { Icon: Wifi, tone: "text-success" },
+  draining: { Icon: WifiHigh, tone: "text-warning" },
   recently_lost: { Icon: WifiHigh, tone: "text-warning" },
   offline: { Icon: WifiOff, tone: "text-muted-foreground" },
   about_to_gc: { Icon: WifiOff, tone: "text-destructive" },
@@ -95,6 +126,7 @@ export function HealthIcon({
 // `useHealthLabel` hook below instead.
 const HEALTH_LABEL_EN: Record<RuntimeHealth, string> = {
   online: "Online",
+  draining: "Draining",
   recently_lost: "Recently lost",
   offline: "Offline",
   about_to_gc: "About to GC",

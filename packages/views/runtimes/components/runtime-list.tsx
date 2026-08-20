@@ -29,6 +29,7 @@ import {
 import { agentTaskSnapshotOptions } from "@multica/core/agents";
 import {
   deriveRuntimeHealth,
+  runtimeOccupancy,
   runtimeProfileListOptions,
   runtimeUsageOptions,
 } from "@multica/core/runtimes";
@@ -56,6 +57,7 @@ import { useIntentNavigate, useRowLink } from "../../navigation";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useViewingTimezone } from "../../common/use-viewing-timezone";
 import { ProviderLogo } from "./provider-logo";
+import { RuntimePoolBadge } from "./pool-badge";
 import { HealthIcon, useHealthLabel } from "./shared";
 import { DeleteRuntimeDialog } from "./delete-runtime-dialog";
 import { DeleteRuntimeProfileDialog } from "./delete-runtime-profile-dialog";
@@ -214,6 +216,7 @@ function RuntimeNameCell({
         <RuntimeKindBadge runtime={runtime} />
         <PendingRuntimeBadge runtime={runtime} />
         <VisibilityBadge runtime={runtime} />
+        <RuntimePoolBadge runtime={runtime} />
       </div>
     </ListGridCell>
   );
@@ -345,6 +348,14 @@ function HealthCell({
   const offline = health === "offline" || health === "about_to_gc";
   const lastSeen = runtime.last_seen_at ? timeAgo(runtime.last_seen_at) : null;
   const active = workload.runningCount + workload.queuedCount;
+  // W9 occupancy suffix: the scheduler's slot view ("2/4") — only when the
+  // backend reported it. Absent on pre-W9 backends and the owner=me read;
+  // omitted at 0/N so idle rows stay clean, shown once any slot is held or
+  // the ceiling is reached (the derived-busy signal the scheduler uses).
+  const occupancySuffix = runtimeOccupancySuffix(runtime, {
+    slots: (v) => t(($) => $.list.occupancy_suffix, v),
+    slotsNoCeiling: (v) => t(($) => $.list.occupancy_suffix_no_ceiling, v),
+  });
 
   return (
     <ListGridCell className="gap-1.5">
@@ -360,9 +371,37 @@ function HealthCell({
             {tAgents(($) => $.row.task_count, { count: active })}
           </span>
         )}
+        {occupancySuffix && (
+          <span className="text-muted-foreground"> · {occupancySuffix}</span>
+        )}
       </span>
     </ListGridCell>
   );
+}
+
+// Scheduling-occupancy text for a runtime row (W9). Translation is injected
+// so this stays a pure function testable without a DOM. Mirrors the machine
+// header's readout semantics: "N/M slots" needs both figures; a known count
+// without a ceiling renders the bare count; no data renders nothing at all —
+// never "0/0", which would read as a verified idle runtime.
+export function runtimeOccupancySuffix(
+  runtime: AgentRuntime,
+  fmt: {
+    slots: (v: { current: number; max: number }) => string;
+    slotsNoCeiling: (v: { current: number }) => string;
+  },
+): string | null {
+  const occupancy = runtimeOccupancy(runtime);
+  if (!occupancy.known) return null;
+  const max =
+    typeof runtime.max_concurrency === "number" && runtime.max_concurrency > 0
+      ? runtime.max_concurrency
+      : 0;
+  if (max > 0) {
+    if (occupancy.current === 0) return null;
+    return fmt.slots({ current: occupancy.current, max });
+  }
+  return occupancy.current > 0 ? fmt.slotsNoCeiling({ current: occupancy.current }) : null;
 }
 
 // Per-row cost — only renders a 7d total + delta vs the prior 7d, so we

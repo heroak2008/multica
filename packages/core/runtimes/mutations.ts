@@ -65,3 +65,29 @@ export function useUpdateRuntime(wsId: string) {
     },
   });
 }
+
+// W9 drain/undrain. Both are idempotent server-side, so no optimistic patch:
+// the server's returned row is authoritative and the settled invalidation
+// refreshes the list, the machine grouping and the occupancy readout. The
+// server also broadcasts daemon:register(action=update), so OTHER clients
+// refresh through the existing WS subscription without a runtime:updated
+// event (deliberate W9 scope cut — see the delivery report).
+export function useDrainRuntime(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runtimeId: string) => api.drainRuntime(runtimeId),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}
+
+export function useUndrainRuntime(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runtimeId: string) => api.undrainRuntime(runtimeId),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}

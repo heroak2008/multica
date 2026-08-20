@@ -1795,6 +1795,101 @@ describe("ApiClient explicit workspace targeting", () => {
   });
 });
 
+// W9: the runtime list is now gated through AgentRuntimeListSchema. These
+// cases cover the client wiring only — the field-by-field leniency matrix
+// lives in runtime-pool-schema.test.ts beside the schema.
+describe("ApiClient runtime list / drain schema wiring", () => {
+  const w9Row = {
+    id: "11111111-1111-1111-1111-111111111111",
+    workspace_id: "ws-1",
+    daemon_id: "daemon-1",
+    name: "Claude (dev.local)",
+    runtime_mode: "local",
+    provider: "claude",
+    status: "draining",
+    device_info: "dev.local",
+    metadata: {},
+    owner_id: "user-1",
+    visibility: "private",
+    last_seen_at: "2026-05-17T11:59:50Z",
+    created_at: "2026-05-17T11:00:00Z",
+    updated_at: "2026-05-17T11:00:00Z",
+    pool: "gpu",
+    labels: { os: "linux" },
+    capabilities: { tools: { node: "22.4.0" }, actions: ["code-edit"] },
+    max_concurrency: 4,
+    current_occupancy: 2,
+  };
+
+  function stubJson(body: unknown, status = 200) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+  }
+
+  it("returns runtime rows with the W9 pool fields intact", async () => {
+    stubJson([w9Row]);
+    const runtimes = await new ApiClient("https://api.example.test").listRuntimes();
+    expect(runtimes[0]).toMatchObject({ pool: "gpu", max_concurrency: 4 });
+  });
+
+  it("degrades a malformed list body to [] instead of throwing", async () => {
+    stubJson({ runtimes: "not-an-array" });
+    await expect(
+      new ApiClient("https://api.example.test").listRuntimes(),
+    ).resolves.toEqual([]);
+  });
+
+  it("POSTs drain and returns the parsed runtime row", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ...w9Row, status: "draining" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await new ApiClient("https://api.example.test").drainRuntime(
+      "rt-1",
+    );
+    expect(runtime.status).toBe("draining");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe("https://api.example.test/api/runtimes/rt-1/drain");
+    expect(init.method).toBe("POST");
+  });
+
+  it("POSTs undrain and returns the parsed runtime row", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ...w9Row, status: "online" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await new ApiClient(
+      "https://api.example.test",
+    ).undrainRuntime("rt-1");
+    expect(runtime.status).toBe("online");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe("https://api.example.test/api/runtimes/rt-1/undrain");
+    expect(init.method).toBe("POST");
+  });
+});
+
+
 describe("ApiClient model discovery response schema", () => {
   const completed = {
     id: "req-1",
