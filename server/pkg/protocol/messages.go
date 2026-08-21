@@ -357,6 +357,12 @@ type DaemonHeartbeatRequestPayload struct {
 	Pool         string            `json:"pool,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
 	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
+	// RuntimeKind (W11) is the optional execution-channel type. Old daemons
+	// omit it and the row keeps its stored value (default 'cli', the only
+	// executable kind today); an unrecognized value is ignored with a warn
+	// log rather than failing the beat. business_labels is deliberately NOT
+	// part of any daemon→server payload: that layer is server-owned.
+	RuntimeKind string `json:"runtime_kind,omitempty"`
 }
 
 // DaemonHeartbeatAckPayload is the server's reply to DaemonHeartbeatRequestPayload.

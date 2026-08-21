@@ -1493,6 +1493,12 @@ export const AgentRuntimeSchema = z
     capabilities: RuntimeCapabilitiesSchema.optional().catch(undefined),
     max_concurrency: z.number().optional().catch(undefined),
     current_occupancy: z.number().nullable().optional().catch(undefined),
+    // W11 fields. runtime_kind is a server-driven enum ("cli" | "server" |
+    // "rest_agent" today) parsed as a plain string so an unknown future kind
+    // survives — the UI renders it via an exhaustive switch with a default
+    // branch. business_labels is the server-owned layer (PATCH-only writes).
+    runtime_kind: z.string().optional().catch(undefined),
+    business_labels: z.record(z.string(), z.string()).optional().catch(undefined),
     last_seen_at: z.string().nullable().default(null),
     created_at: z.string().default(""),
     updated_at: z.string().default(""),

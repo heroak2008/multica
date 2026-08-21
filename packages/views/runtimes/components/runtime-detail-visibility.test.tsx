@@ -88,11 +88,18 @@ vi.mock("@multica/core/runtimes", () => ({
     mutateAsync: (...args: unknown[]) => mockDeleteRuntimeProfile(...args),
   }),
   // PoolSection (W9) reads pool metadata through these helpers; the
-  // empty-pool fixture exercises the "default" branch everywhere.
+  // empty-pool fixture exercises the "default" branch everywhere. W11 adds
+  // the kind badge and the business-attribute layer helpers.
   DEFAULT_RUNTIME_POOL: "default",
+  RUNTIME_KIND_CLI: "cli",
+  RUNTIME_KIND_SERVER: "server",
+  RUNTIME_KIND_REST_AGENT: "rest_agent",
+  runtimeKindOrDefault: (rt: { runtime_kind?: string }) =>
+    rt?.runtime_kind?.trim() || "cli",
   runtimePoolOrDefault: (rt: { pool?: string }) =>
     rt?.pool?.trim() || "default",
   runtimeLabelEntries: () => [],
+  runtimeBusinessLabelEntries: () => [],
   runtimeToolEntries: () => [],
   runtimeActionEntries: () => [],
   runtimeOccupancy: () => ({ known: false, current: 0 }),
@@ -127,9 +134,11 @@ vi.mock("@multica/core/runtimes/mutations", () => ({
     mutateAsync: vi.fn(),
   }),
   // RuntimeDetail renders the W9 PoolSection, whose drain/undrain hooks must
-  // exist on this mock even though these tests never click them.
+  // exist on this mock even though these tests never click them. W11 adds the
+  // business-labels hook the same way.
   useDrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
   useUndrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
+  useUpdateRuntimeBusinessLabels: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 // Stubbing ProviderLogo / UsageSection avoids dragging in chart libs and

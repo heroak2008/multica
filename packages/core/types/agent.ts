@@ -128,6 +128,22 @@ export interface RuntimeDevice {
    * (the `owner=me` list); treat as unknown, never as 0-known.
    */
   current_occupancy?: number | null;
+  /**
+   * Execution-channel type (W11). "cli" — the daemon spawns the agent
+   * process locally — is the only executable kind today; "server" and
+   * "rest_agent" are P2 placeholders. Server-driven enum: backends predating
+   * W11 omit the field and future kinds may appear before the client knows
+   * them, so consumers must normalize with runtimeKindOrDefault and render
+   * an exhaustive switch with a default branch.
+   */
+  runtime_kind?: string;
+  /**
+   * Server-owned business attributes (W11), edited via PATCH — the daemon
+   * never writes them, so they survive heartbeats. At match time they merge
+   * over `labels` (business wins on key conflict). Older backends omit the
+   * field; default to `{}`.
+   */
+  business_labels?: Record<string, string>;
   last_seen_at: string | null;
   created_at: string;
   updated_at: string;

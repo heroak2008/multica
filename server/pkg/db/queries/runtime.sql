@@ -70,7 +70,10 @@ WHERE id = $1 AND workspace_id = $2;
 -- pool/labels/capabilities carry the daemon's W2 pool-scheduling identity.
 -- The handler normalizes absent fields to the column defaults ('default',
 -- '{}', '{}') before calling, so an old daemon that never sends them always
--- lands on the defaults.
+-- lands on the defaults. runtime_kind (W11) follows the same rule: an old
+-- daemon lands on 'cli', the only executable kind today. business_labels is
+-- deliberately absent from every daemon-facing write — it is server-owned
+-- (PATCH only) and the upsert must never clobber it.
 INSERT INTO agent_runtime (
     workspace_id,
     daemon_id,
@@ -84,8 +87,9 @@ INSERT INTO agent_runtime (
     last_seen_at,
     pool,
     labels,
-    capabilities
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11, $12)
+    capabilities,
+    runtime_kind
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11, $12, $13)
 -- Built-in runtimes carry no profile_id. The arbiter is the partial unique
 -- index from migration 121 (WHERE profile_id IS NULL); the predicate must be
 -- spelled out so Postgres selects that partial index, not the custom-runtime
@@ -104,6 +108,7 @@ DO UPDATE SET
     pool = EXCLUDED.pool,
     labels = EXCLUDED.labels,
     capabilities = EXCLUDED.capabilities,
+    runtime_kind = EXCLUDED.runtime_kind,
     last_seen_at = now(),
     updated_at = now()
 RETURNING *, (xmax = 0) AS inserted;
@@ -130,8 +135,9 @@ INSERT INTO agent_runtime (
     last_seen_at,
     pool,
     labels,
-    capabilities
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13)
+    capabilities,
+    runtime_kind
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)
 ON CONFLICT (workspace_id, daemon_id, profile_id) WHERE profile_id IS NOT NULL
 DO UPDATE SET
     name = EXCLUDED.name,
@@ -146,6 +152,7 @@ DO UPDATE SET
     pool = EXCLUDED.pool,
     labels = EXCLUDED.labels,
     capabilities = EXCLUDED.capabilities,
+    runtime_kind = EXCLUDED.runtime_kind,
     last_seen_at = now(),
     updated_at = now()
 RETURNING *, (xmax = 0) AS inserted;
@@ -231,17 +238,32 @@ SET last_seen_at = now()
 WHERE id = ANY(@ids::uuid[]) AND status = 'online';
 
 -- name: UpdateAgentRuntimePoolInfo :execrows
--- Persists the daemon-advertised pool/labels/capabilities triple (W2). The
--- heartbeat path only calls this when the advertised values differ from the
--- stored row, so an unchanged heartbeat costs zero extra DB writes. Unlike
--- TouchAgentRuntimeLastSeen this DOES bump updated_at: a pool-info change is
--- a real state change, and it fires at most once per actual change.
+-- Persists the daemon-advertised pool/labels/capabilities triple (W2) plus
+-- runtime_kind (W11). The heartbeat path only calls this when the advertised
+-- values differ from the stored row, so an unchanged heartbeat costs zero
+-- extra DB writes. Unlike TouchAgentRuntimeLastSeen this DOES bump
+-- updated_at: a pool-info change is a real state change, and it fires at
+-- most once per actual change. business_labels is NOT here on purpose: it
+-- is server-owned (PATCH only) and the heartbeat must never overwrite it.
 UPDATE agent_runtime
 SET pool = @pool,
     labels = @labels,
     capabilities = @capabilities,
+    runtime_kind = @runtime_kind,
     updated_at = now()
 WHERE id = @id;
+
+-- name: UpdateAgentRuntimeBusinessLabels :one
+-- Persists the server-owned business-attribute layer (W11). This is the ONLY
+-- write path for business_labels: the daemon register/heartbeat queries above
+-- deliberately exclude the column so a heartbeat can never clobber an
+-- operator-set attribute. An empty object clears the layer. Gated at the
+-- handler by canEditRuntime, same as visibility/custom_name.
+UPDATE agent_runtime
+SET business_labels = @business_labels,
+    updated_at = now()
+WHERE id = @id
+RETURNING *;
 
 -- name: MarkAgentRuntimeOnline :one
 -- Used on the offline→online transition (and on first heartbeat after

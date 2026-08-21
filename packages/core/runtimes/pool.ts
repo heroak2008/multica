@@ -86,6 +86,41 @@ export function runtimeLabelEntries(
     .sort(([a], [b]) => a.localeCompare(b));
 }
 
+// Runtime kinds (W11), matching the CHECK constraint on
+// agent_runtime.runtime_kind (migration 350). "cli" is the only executable
+// kind today; the other two are P2 placeholders.
+export const RUNTIME_KIND_CLI = "cli";
+export const RUNTIME_KIND_SERVER = "server";
+export const RUNTIME_KIND_REST_AGENT = "rest_agent";
+
+/**
+ * The runtime's execution-channel kind, normalized (W11). Backends predating
+ * W11 omit `runtime_kind` and an empty string never occurs on real rows
+ * (NOT NULL DEFAULT 'cli'), so both collapse to "cli". An unrecognized
+ * future kind is returned verbatim — the UI switch must keep a default
+ * branch for it.
+ */
+export function runtimeKindOrDefault(
+  runtime: Pick<AgentRuntime, "runtime_kind"> | undefined | null,
+): string {
+  const kind = runtime?.runtime_kind?.trim();
+  return kind ? kind : RUNTIME_KIND_CLI;
+}
+
+/**
+ * Sorted business-attribute entries (W11), same rendering contract as
+ * runtimeLabelEntries. These are the server-owned layer edited via PATCH.
+ */
+export function runtimeBusinessLabelEntries(
+  runtime: Pick<AgentRuntime, "business_labels">,
+): Array<[string, string]> {
+  const labels = runtime.business_labels;
+  if (!labels) return [];
+  return Object.entries(labels)
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string")
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
 export interface RuntimeToolEntry {
   name: string;
   /** Version string, or null when the daemon advertised `true` (present, version unknown). */

@@ -57,6 +57,17 @@ type AgentRuntimeResponse struct {
 	Capabilities     map[string]any    `json:"capabilities,omitempty"`
 	MaxConcurrency   int32             `json:"max_concurrency,omitempty"`
 	CurrentOccupancy *int64            `json:"current_occupancy,omitempty"`
+
+	// RuntimeKind is the execution-channel type (W11): 'cli' is the only
+	// executable kind today (daemon spawns the agent process); 'server' and
+	// 'rest_agent' are P2 placeholders. Always present on rows created after
+	// migration 350 (NOT NULL DEFAULT 'cli'); older clients ignore it.
+	RuntimeKind string `json:"runtime_kind,omitempty"`
+	// BusinessLabels is the server-owned business-attribute layer (W11),
+	// written only via PATCH — the daemon never writes it. At match time it
+	// is merged over Labels (business wins on key conflict); see
+	// poolsched.MergedLabels.
+	BusinessLabels map[string]string `json:"business_labels,omitempty"`
 }
 
 func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
@@ -88,7 +99,26 @@ func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
 		UpdatedAt:    timestampToString(rt.UpdatedAt),
 	}
 	applyPoolFields(&resp, rt.Pool, rt.Labels, rt.Capabilities, rt.MaxConcurrency)
+	applyW11Fields(&resp, rt.RuntimeKind, rt.BusinessLabels)
 	return resp
+}
+
+// applyW11Fields stamps the W11 columns onto a response. An empty stored
+// kind (a zero-value row, never a real one — the column is NOT NULL DEFAULT
+// 'cli') normalizes to 'cli' so clients always see a valid kind. A malformed
+// business_labels document decodes to empty, matching the labels contract in
+// applyPoolFields.
+func applyW11Fields(resp *AgentRuntimeResponse, runtimeKind string, businessLabels []byte) {
+	if runtimeKind == "" {
+		runtimeKind = runtimeKindCLI
+	}
+	resp.RuntimeKind = runtimeKind
+	if len(businessLabels) > 0 {
+		var decoded map[string]string
+		if err := json.Unmarshal(businessLabels, &decoded); err == nil {
+			resp.BusinessLabels = decoded
+		}
+	}
 }
 
 // occupancyRowToResponse adapts one ListAgentRuntimesWithOccupancyRow (W3)
@@ -117,6 +147,8 @@ func occupancyRowToResponse(row db.ListAgentRuntimesWithOccupancyRow) AgentRunti
 		Labels:         row.Labels,
 		Capabilities:   row.Capabilities,
 		MaxConcurrency: row.MaxConcurrency,
+		RuntimeKind:    row.RuntimeKind,
+		BusinessLabels: row.BusinessLabels,
 	})
 	occupancy := row.CurrentOccupancy
 	resp.CurrentOccupancy = &occupancy
@@ -583,6 +615,56 @@ type UpdateAgentRuntimeRequest struct {
 	// runtime per provider) instead of just this one. Ignored when the
 	// runtime has no daemon_id.
 	ApplyToMachine bool `json:"apply_to_machine,omitempty"`
+	// BusinessLabels replaces the server-owned business-attribute layer
+	// (W11). A JSON null / absent field leaves it unchanged; an empty object
+	// clears it. Values are pointers so a JSON null entry ({"team": null})
+	// is distinguishable from an empty string and rejected — the merge into
+	// scheduling labels (poolsched.MergedLabels) is string-valued only.
+	// Gated by canEditRuntime, same as the rest of this request.
+	BusinessLabels *map[string]*string `json:"business_labels,omitempty"`
+}
+
+// Business-label validation bounds (W11). Business labels join the W5
+// selector's label constraint at match time (merged over the machine
+// labels), so they get the tight bounds a scheduling document needs. The
+// error messages name the offending key so an API caller can fix the exact
+// entry.
+const (
+	maxBusinessLabelEntries  = 32
+	maxBusinessLabelKeyLen   = 64
+	maxBusinessLabelValueLen = 128
+)
+
+// normalizeBusinessLabels validates a PATCH business_labels document and
+// returns the canonical JSON to store: keys and values are whitespace
+// trimmed, a whitespace-only key or a null value is rejected, and two keys
+// colliding after the trim keep the later entry. The error string is the
+// client-facing message; empty means valid.
+func normalizeBusinessLabels(raw map[string]*string) ([]byte, string) {
+	if len(raw) > maxBusinessLabelEntries {
+		return nil, fmt.Sprintf("business_labels allows at most %d entries", maxBusinessLabelEntries)
+	}
+	normalized := make(map[string]string, len(raw))
+	for key, value := range raw {
+		k := strings.TrimSpace(key)
+		if k == "" {
+			return nil, "business label keys must be non-empty"
+		}
+		if len([]rune(k)) > maxBusinessLabelKeyLen {
+			return nil, fmt.Sprintf("business label key %q is too long (max %d characters)", k, maxBusinessLabelKeyLen)
+		}
+		if value == nil {
+			return nil, fmt.Sprintf("business label %q must have a string value, not null", k)
+		}
+		v := strings.TrimSpace(*value)
+		if len([]rune(v)) > maxBusinessLabelValueLen {
+			return nil, fmt.Sprintf("business label %q value is too long (max %d characters)", k, maxBusinessLabelValueLen)
+		}
+		normalized[k] = v
+	}
+	// A map[string]string marshal cannot fail.
+	out, _ := json.Marshal(normalized)
+	return out, ""
 }
 
 // maxRuntimeCustomNameLen caps a runtime's custom name. Default names are
@@ -657,6 +739,18 @@ func (h *Handler) UpdateAgentRuntime(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var businessLabelsJSON []byte
+	needBusinessLabels := false
+	if req.BusinessLabels != nil {
+		normalized, errMsg := normalizeBusinessLabels(*req.BusinessLabels)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		businessLabelsJSON = normalized
+		needBusinessLabels = true
+	}
+
 	changed := false
 
 	if needVisibility {
@@ -720,6 +814,20 @@ func (h *Handler) UpdateAgentRuntime(w http.ResponseWriter, r *http.Request) {
 			rt = updated
 			changed = true
 		}
+	}
+
+	if needBusinessLabels {
+		updated, err := h.Queries.UpdateAgentRuntimeBusinessLabels(r.Context(), db.UpdateAgentRuntimeBusinessLabelsParams{
+			ID:             runtimeUUID,
+			BusinessLabels: businessLabelsJSON,
+		})
+		if err != nil {
+			slog.Error("UpdateAgentRuntimeBusinessLabels failed", "error", err, "runtime_id", runtimeID)
+			writeError(w, http.StatusInternalServerError, "failed to update runtime")
+			return
+		}
+		rt = updated
+		changed = true
 	}
 
 	if changed {

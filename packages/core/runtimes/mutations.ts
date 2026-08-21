@@ -66,6 +66,26 @@ export function useUpdateRuntime(wsId: string) {
   });
 }
 
+// useUpdateRuntimeBusinessLabels replaces the server-owned business-attribute
+// layer on a runtime (W11). The PATCH sends the whole document — an empty
+// object clears it — and the settled invalidation refreshes the detail page
+// and the list (which shows business labels in the pool section).
+export function useUpdateRuntimeBusinessLabels(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      runtimeId,
+      businessLabels,
+    }: {
+      runtimeId: string;
+      businessLabels: Record<string, string>;
+    }) => api.updateRuntime(runtimeId, { business_labels: businessLabels }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}
+
 // W9 drain/undrain. Both are idempotent server-side, so no optimistic patch:
 // the server's returned row is authoritative and the settled invalidation
 // refreshes the list, the machine grouping and the occupancy readout. The

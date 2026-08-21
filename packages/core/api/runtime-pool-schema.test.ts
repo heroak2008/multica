@@ -156,6 +156,53 @@ describe("AgentRuntimeListSchema (W9 pool fields)", () => {
     ).toEqual([]);
   });
 
+  it("parses the W11 runtime_kind / business_labels fields", () => {
+    const parsed = parseWithFallback(
+      [
+        {
+          ...baseRuntime,
+          runtime_kind: "cli",
+          business_labels: { team: "payments", env: "prod" },
+        },
+      ],
+      AgentRuntimeListSchema,
+      EMPTY_LIST,
+      ENDPOINT,
+    );
+    expect(parsed[0]?.runtime_kind).toBe("cli");
+    expect(parsed[0]?.business_labels).toEqual({ team: "payments", env: "prod" });
+  });
+
+  it("degrades wrong-typed W11 fields independently instead of failing the row", () => {
+    const parsed = parseWithFallback(
+      [
+        {
+          ...baseRuntime,
+          runtime_kind: 42,
+          business_labels: ["not", "an", "object"],
+        },
+      ],
+      AgentRuntimeListSchema,
+      EMPTY_LIST,
+      ENDPOINT,
+    );
+    // `.catch(undefined)` per additive field: the runtime still renders and
+    // the kind falls back to "cli" in the UI layer.
+    expect(parsed[0]?.id).toBe(baseRuntime.id);
+    expect(parsed[0]?.runtime_kind).toBeUndefined();
+    expect(parsed[0]?.business_labels).toBeUndefined();
+  });
+
+  it("keeps an unknown future runtime_kind (server-driven enum survives the schema)", () => {
+    const parsed = parseWithFallback(
+      [{ ...baseRuntime, runtime_kind: "future_kind" }],
+      AgentRuntimeListSchema,
+      EMPTY_LIST,
+      ENDPOINT,
+    );
+    expect(parsed[0]?.runtime_kind).toBe("future_kind");
+  });
+
   it("keeps unknown future fields via .loose()", () => {
     const parsed = parseWithFallback(
       [{ ...w9Runtime, future_field: true }],

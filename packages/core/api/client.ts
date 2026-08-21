@@ -1805,6 +1805,12 @@ export class ApiClient {
       custom_name?: string;
       /** Apply custom_name to every runtime on the same machine. */
       apply_to_machine?: boolean;
+      /**
+       * Server-owned business attributes (W11). Replaces the whole layer:
+       * pass `{}` to clear it, omit to leave it unchanged. The daemon never
+       * writes this layer. Owner / workspace admin only.
+       */
+      business_labels?: Record<string, string>;
     },
   ): Promise<AgentRuntime> {
     return this.fetch(`/api/runtimes/${runtimeId}`, {

@@ -209,15 +209,56 @@ type DaemonRegisterRequest struct {
 	Pool         string            `json:"pool,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
 	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
+	// RuntimeKind is the optional W11 execution-channel type. Old daemons
+	// omit it and the row lands on the column default 'cli'. business_labels
+	// is deliberately NOT accepted here: it is server-owned (PATCH only) and
+	// no daemon→server write path may touch it.
+	RuntimeKind string `json:"runtime_kind,omitempty"`
+}
+
+// Runtime kinds (W11). runtimeKindCLI is the only executable kind today —
+// the daemon spawns the agent process locally. The other two are reserved
+// placeholders for the P2 server-side agent work; the CHECK constraint on
+// agent_runtime.runtime_kind (migration 350) is the authoritative list.
+const (
+	runtimeKindCLI       = "cli"
+	runtimeKindServer    = "server"
+	runtimeKindRESTAgent = "rest_agent"
+)
+
+func validRuntimeKind(kind string) bool {
+	switch kind {
+	case runtimeKindCLI, runtimeKindServer, runtimeKindRESTAgent:
+		return true
+	}
+	return false
+}
+
+// normalizeRuntimeKind validates the optional daemon-advertised runtime kind
+// (W11). Empty means "not advertised" and normalizes to runtimeKindCLI. An
+// unrecognized value returns ok=false — register rejects it with 400 (the
+// same fail-fast policy a malformed capabilities document gets there), while
+// heartbeat skips the pool-info write instead of failing the beat.
+func normalizeRuntimeKind(kind string) (string, bool) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return runtimeKindCLI, true
+	}
+	if !validRuntimeKind(kind) {
+		return "", false
+	}
+	return kind, true
 }
 
 // runtimePoolInfo is the normalized pool/labels/capabilities triple carried
-// by daemon register and heartbeat requests (W2). Labels and Capabilities
-// are normalized JSON documents, never nil.
+// by daemon register and heartbeat requests (W2), plus the W11 runtime kind.
+// Labels and Capabilities are normalized JSON documents, never nil;
+// RuntimeKind is always a valid kind (runtimeKindCLI when not advertised).
 type runtimePoolInfo struct {
 	Pool         string
 	Labels       []byte
 	Capabilities []byte
+	RuntimeKind  string
 }
 
 // normalizePoolInfo builds the runtimePoolInfo for a request. An empty pool
@@ -260,11 +301,19 @@ func jsonbSemanticallyEqual(a, b []byte) bool {
 }
 
 // runtimePoolInfoDiffers reports whether the advertised triple differs from
-// the runtime row's stored values.
+// the runtime row's stored values. RuntimeKind is compared too (W11); an
+// empty stored kind (a zero-value fixture row, never a real row — the column
+// is NOT NULL DEFAULT 'cli') reads as 'cli' so a legacy advertisement does
+// not force a write.
 func runtimePoolInfoDiffers(rt db.AgentRuntime, info *runtimePoolInfo) bool {
+	storedKind := rt.RuntimeKind
+	if storedKind == "" {
+		storedKind = runtimeKindCLI
+	}
 	return rt.Pool != info.Pool ||
 		!jsonbSemanticallyEqual(rt.Labels, info.Labels) ||
-		!jsonbSemanticallyEqual(rt.Capabilities, info.Capabilities)
+		!jsonbSemanticallyEqual(rt.Capabilities, info.Capabilities) ||
+		storedKind != info.RuntimeKind
 }
 
 type daemonWorkspaceReposResponse struct {
@@ -510,6 +559,14 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid capabilities document")
 		return
 	}
+	// W11 runtime kind. Register fails fast on an unrecognized value (same
+	// policy as the capabilities document above); an omitted kind lands on
+	// 'cli', the only executable kind today.
+	runtimeKind, kindOK := normalizeRuntimeKind(req.RuntimeKind)
+	if !kindOK {
+		writeError(w, http.StatusBadRequest, "runtime_kind must be one of 'cli', 'server', 'rest_agent'")
+		return
+	}
 	pool, labels, capabilities := "default", []byte("{}"), []byte("{}")
 	if poolInfo != nil {
 		pool, labels, capabilities = poolInfo.Pool, poolInfo.Labels, poolInfo.Capabilities
@@ -580,6 +637,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 						Pool:         pool,
 						Labels:       labels,
 						Capabilities: capabilities,
+						RuntimeKind:  runtimeKind,
 					}
 				},
 			)
@@ -624,6 +682,8 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				LegacyDaemonID: prow.LegacyDaemonID,
 				Visibility:     prow.Visibility,
 				ProfileID:      prow.ProfileID,
+				RuntimeKind:    prow.RuntimeKind,
+				BusinessLabels: prow.BusinessLabels,
 			}
 		} else {
 			row, err := h.Queries.UpsertAgentRuntime(r.Context(), db.UpsertAgentRuntimeParams{
@@ -639,6 +699,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				Pool:         pool,
 				Labels:       labels,
 				Capabilities: capabilities,
+				RuntimeKind:  runtimeKind,
 			})
 			if err != nil {
 				obsmetrics.RecordEvent(h.Analytics, h.Metrics, analytics.RuntimeFailed(
@@ -672,6 +733,8 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				LegacyDaemonID: row.LegacyDaemonID,
 				Visibility:     row.Visibility,
 				ProfileID:      row.ProfileID,
+				RuntimeKind:    row.RuntimeKind,
+				BusinessLabels: row.BusinessLabels,
 			}
 		}
 
@@ -770,6 +833,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 					Pool:         pool,
 					Labels:       labels,
 					Capabilities: capabilities,
+					RuntimeKind:  runtimeKind,
 				}
 			},
 		)
@@ -1072,6 +1136,10 @@ type DaemonHeartbeatRequest struct {
 	Pool         string            `json:"pool,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
 	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
+	// RuntimeKind is the optional W11 execution-channel type (omitted by old
+	// daemons → stored value untouched, default 'cli'). business_labels is
+	// deliberately NOT accepted: that layer is server-owned (PATCH only).
+	RuntimeKind string `json:"runtime_kind,omitempty"`
 }
 
 // heartbeatHasPendingTimeout bounds the cheap HasPending probe on the
@@ -1210,6 +1278,19 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 			"runtime_id", req.RuntimeID)
 		poolInfo = nil
 	}
+	if poolInfo != nil {
+		// W11 runtime kind rides the same write. An unrecognized value gets
+		// the malformed-capabilities policy: never fail the beat, never let a
+		// partially-invalid advertisement clobber the stored row.
+		runtimeKind, kindOK := normalizeRuntimeKind(req.RuntimeKind)
+		if !kindOK {
+			slog.Warn("daemon heartbeat: ignoring unrecognized runtime_kind",
+				"runtime_id", req.RuntimeID, "runtime_kind", req.RuntimeKind)
+			poolInfo = nil
+		} else {
+			poolInfo.RuntimeKind = runtimeKind
+		}
+	}
 
 	ack, m, err := h.processHeartbeat(r.Context(), rt, req.SupportsBatchImport, poolInfo)
 	updateMs = m.UpdateMs
@@ -1291,6 +1372,17 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 		slog.Warn("daemon ws heartbeat: ignoring malformed capabilities document",
 			"runtime_id", payload.RuntimeID)
 		poolInfo = nil
+	}
+	if poolInfo != nil {
+		// W11 runtime kind, same policy as the HTTP path.
+		runtimeKind, kindOK := normalizeRuntimeKind(payload.RuntimeKind)
+		if !kindOK {
+			slog.Warn("daemon ws heartbeat: ignoring unrecognized runtime_kind",
+				"runtime_id", payload.RuntimeID, "runtime_kind", payload.RuntimeKind)
+			poolInfo = nil
+		} else {
+			poolInfo.RuntimeKind = runtimeKind
+		}
 	}
 	ack, _, err := h.processHeartbeat(ctx, rt, payload.SupportsBatchImport, poolInfo)
 	return ack, err
@@ -1377,6 +1469,7 @@ func (h *Handler) processHeartbeat(ctx context.Context, rt db.AgentRuntime, supp
 			Pool:         poolInfo.Pool,
 			Labels:       poolInfo.Labels,
 			Capabilities: poolInfo.Capabilities,
+			RuntimeKind:  poolInfo.RuntimeKind,
 		}); err != nil {
 			// Non-fatal: liveness was already recorded above, and the next
 			// beat re-attempts the write while the values still differ.

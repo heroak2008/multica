@@ -207,7 +207,7 @@ export function RuntimeDetail({
             <PoolSection
               runtime={runtime}
               wsId={wsId}
-              canDrain={!!canEditRuntime}
+              canEdit={!!canEditRuntime}
             />
             <DiagnosticsCard
               runtime={runtime}
