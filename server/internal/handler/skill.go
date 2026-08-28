@@ -245,9 +245,16 @@ type AddAgentSkillsRequest struct {
 
 // --- Helpers ---
 
-// validateFilePath checks that a file path is safe (no traversal, no absolute paths).
+// validateFilePath checks that a file path is safe (no traversal, no absolute
+// paths). It must accept exactly what the daemon's safeSkillFilePath accepts:
+// backslash-separated paths uploaded from Windows clients pass filepath checks
+// on a Linux server (IsAbs/Clean are separator-blind for "\"), but the daemon
+// rejects them at bundle validation — a skill saved that way can never execute.
 func validateFilePath(p string) bool {
 	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "\\") || strings.Contains(p, "\x00") {
 		return false
 	}
 	if filepath.IsAbs(p) {
@@ -257,7 +264,7 @@ func validateFilePath(p string) bool {
 	if strings.HasPrefix(cleaned, "..") {
 		return false
 	}
-	return true
+	return cleaned == p
 }
 
 func (h *Handler) loadSkillForUser(w http.ResponseWriter, r *http.Request, id string) (db.Skill, bool) {

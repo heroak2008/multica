@@ -1107,7 +1107,19 @@ func cleanupMcpConfigTemp(path string) {
 var detectVersionTimeout = 10 * time.Second
 
 func detectCLIVersion(ctx context.Context, runtimeCmd Command) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, detectVersionTimeout)
+	return detectCLIVersionWithBudget(ctx, runtimeCmd, 0)
+}
+
+// detectCLIVersionWithBudget runs the --version probe with an optional
+// per-runtime timeout override. A zero budget keeps the package default.
+// Built-in runtime descriptors pass their VersionProbeTimeout here for CLIs
+// whose startup cost makes the default bound too tight.
+func detectCLIVersionWithBudget(ctx context.Context, runtimeCmd Command, budget time.Duration) (string, error) {
+	timeout := detectVersionTimeout
+	if budget > 0 {
+		timeout = budget
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := runtimeCmd.exec(ctx, "--version")

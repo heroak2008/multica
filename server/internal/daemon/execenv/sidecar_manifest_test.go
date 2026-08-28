@@ -161,6 +161,7 @@ var allFileBasedProviders = []string{
 	"qwen",
 	"qwenpaw",
 	"mcode",
+	"codearts",
 }
 
 // TestPrepareThenCleanupSidecarsRoundTripEmptyWorkdir is the headline

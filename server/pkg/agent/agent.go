@@ -426,6 +426,17 @@ func DetectVersion(ctx context.Context, cmd Command) (string, error) {
 	return detectCLIVersion(ctx, cmd)
 }
 
+// DetectVersionForRuntime is DetectVersion with a built-in runtime's
+// VersionProbeTimeout applied. The daemon's probe path calls this so a slow
+// CLI's descriptor can widen the budget.
+func DetectVersionForRuntime(ctx context.Context, cmd Command, runtimeID string) (string, error) {
+	budget := time.Duration(0)
+	if desc, ok := BuiltinRuntimeByID(runtimeID); ok {
+		budget = desc.VersionProbeTimeout
+	}
+	return detectCLIVersionWithBudget(ctx, cmd, budget)
+}
+
 // launchHeaders maps each supported agent type to the user-visible skeleton
 // that the daemon spawns before any custom_args are appended. This is
 // intentionally minimal — only the command + subcommand (or a short mode

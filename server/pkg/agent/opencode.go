@@ -42,18 +42,41 @@ var opencodeBlockedArgs = map[string]blockedArgMode{
 
 // opencodeBackend implements Backend by spawning `opencode run --format json`
 // and reading streaming JSON events from stdout — the same pattern as Claude.
+//
+// It also backs the "codearts" built-in runtime identity — a fork of OpenCode
+// that speaks the same JSON event protocol (see BuiltinRuntimes).
 type opencodeBackend struct {
 	cfg Config
+	// defaultExecutable overrides the fallback binary name when
+	// cfg.ExecutablePath is empty ("codearts" instead of "opencode").
+	defaultExecutable string
+	// providerLabel is the human-facing name used in error strings; empty
+	// means "opencode".
+	providerLabel string
+}
+
+// applyBuiltinRuntimeOverrides implements the descriptor→backend contract so
+// opencode-family runtime identities can carry their own executable and label.
+func (b *opencodeBackend) applyBuiltinRuntimeOverrides(desc BuiltinRuntime) {
+	b.defaultExecutable = desc.DefaultExecutable
+	b.providerLabel = desc.ProviderLabel
 }
 
 func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+	label := b.providerLabel
+	if label == "" {
+		label = "opencode"
+	}
 	execPath := b.cfg.ExecutablePath
+	if execPath == "" {
+		execPath = b.defaultExecutable
+	}
 	if execPath == "" {
 		execPath = "opencode"
 	}
 	resolved, err := exec.LookPath(execPath)
 	if err != nil {
-		return nil, fmt.Errorf("opencode executable not found at %q: %w", execPath, err)
+		return nil, fmt.Errorf("%s executable not found at %q: %w", label, execPath, err)
 	}
 	if runtime.GOOS == "windows" {
 		if native := resolveOpenCodeNativeFromShim(resolved, os.Stat); native != "" {

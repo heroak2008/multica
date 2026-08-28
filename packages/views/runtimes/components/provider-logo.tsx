@@ -342,6 +342,8 @@ export function ProviderLogo({
       return <CodexLogo className={className} />;
     case "opencode":
       return <OpenCodeLogo className={className} />;
+    case "codearts":
+      return <OpenCodeLogo className={className} />;
     case "deveco":
       return <DevecoLogo className={className} />;
     case "openclaw":

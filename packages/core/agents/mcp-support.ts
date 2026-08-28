@@ -17,6 +17,7 @@ const MCP_SUPPORTED_PROVIDERS = new Set([
   "dsh",
   "kiro",
   "opencode",
+  "codearts",
   "openclaw",
   "qoder",
   "qoderclicn",

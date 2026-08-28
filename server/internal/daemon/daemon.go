@@ -256,6 +256,13 @@ var (
 		if err != nil || info.IsDir() {
 			return false
 		}
+		// Windows has no execute permission bits: os.Stat reports 0666 for
+		// every regular file, so the Unix perm gate would reject every
+		// override on that platform. Existence + non-directory is the
+		// best-available signal there.
+		if runtime.GOOS == "windows" {
+			return true
+		}
 		return info.Mode().Perm()&0o111 != 0
 	}
 )
@@ -2311,7 +2318,17 @@ func (d *Daemon) probeBuiltinRuntime(ctx context.Context, name string, entry Age
 				"name", name, "version", heal.rejected.Detected, "error", heal.rejected.Error())
 			return heal.rejected.Detected, heal.rejected.Error(), builtinProbeBelowMinimum
 		}
-		version, err := detectAgentVersion(ctx, agent.Command{Path: resolved.Path})
+		// Built-in runtimes may widen the --version probe budget (codearts'
+		// self-contained binary takes 6s+ just to print --version, racing the
+		// 10s default under concurrent probes). Families keep the standard
+		// indirection so test stubs of detectAgentVersion still apply.
+		probeVersion := detectAgentVersion
+		if desc, ok := agent.BuiltinRuntimeByID(name); ok && desc.VersionProbeTimeout > 0 {
+			probeVersion = func(ctx context.Context, cmd agent.Command) (string, error) {
+				return agent.DetectVersionForRuntime(ctx, cmd, name)
+			}
+		}
+		version, err := probeVersion(ctx, agent.Command{Path: resolved.Path})
 		if err != nil {
 			lastErr = err
 			if time.Since(startedAt) >= runtimeVersionProbeRetryWindow {

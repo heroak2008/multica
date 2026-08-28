@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // BuiltinRuntime describes a built-in runtime identity that the daemon probes
@@ -67,6 +68,13 @@ type BuiltinRuntime struct {
 	// semantically incompatible one (omp exits non-zero on `--list-models`)
 	// is worse than degrading to manual entry.
 	ModelDiscovery ModelDiscoveryFunc
+
+	// VersionProbeTimeout optionally extends the `--version` probe budget
+	// for this runtime. Zero means the package default (10s), which exists
+	// to fail a wedged probe fast — but a legitimately slow CLI (codearts
+	// is a ~200MB self-contained binary whose --version takes 6s+ on weak
+	// hardware) is not wedged and must not be killed at the default bound.
+	VersionProbeTimeout time.Duration
 }
 
 // ModelDiscoveryFunc discovers available models for a runtime identity.
@@ -97,6 +105,31 @@ var BuiltinRuntimes = []BuiltinRuntime{
 		DefaultExecutable: "omp",
 		ProviderLabel:     "omp",
 		ModelDiscovery:    discoverOmpModels,
+	},
+	{
+		// CodeArts CLI (华为云 CodeArts) is an OpenCode fork: same `run
+		// --format json` event protocol, same `models` text output, same
+		// `.opencode/skills` project layout (the fork keeps OpenCode's
+		// discovery code and rebrands the binary). Its wrapper script sets
+		// OPENCODE_* env vars and execs a bundled binary, so a bare
+		// `codearts` on PATH is the only resolution needed.
+		ID:                "codearts",
+		ProtocolFamily:    "opencode",
+		DefaultCommand:    "codearts",
+		EnvPrefix:         "MULTICA_CODEARTS",
+		DisplayName:       "CodeArts",
+		SkillsDir:         ".opencode/skills",
+		UserSkillsDir:     ".config/opencode/skills",
+		LaunchHeader:      "codearts run (json)",
+		DefaultExecutable: "codearts",
+		ProviderLabel:     "codearts",
+		ModelDiscovery:    discoverOpenCodeModels,
+		// The self-contained binary's --version is extremely slow: 26.6.2
+		// took 6-7s, 26.8.8 ballooned to 20-25s (it boots the whole Node
+		// runtime before printing, and this class of host is modest). The
+		// 10s default would kill the probe on every round; 60s leaves
+		// headroom while still failing a genuinely wedged probe.
+		VersionProbeTimeout: 60 * time.Second,
 	},
 }
 
