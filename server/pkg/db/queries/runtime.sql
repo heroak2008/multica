@@ -3,6 +3,31 @@ SELECT * FROM agent_runtime
 WHERE workspace_id = $1
 ORDER BY created_at ASC;
 
+-- name: ListAgentRuntimesWithOccupancy :many
+-- ListAgentRuntimes plus the read-side busy derivation (W3): 'busy' is never
+-- persisted — a runtime is busy exactly when its occupancy reaches
+-- max_concurrency. Occupancy counts dispatched + running tasks: a dispatched
+-- task already holds a slot (the daemon is spinning it up) even though the
+-- agent process may not have reported 'running' yet. Queued tasks bound to
+-- the runtime do NOT count — they have not consumed a slot.
+--
+-- W5's matcher consumes this as the effective state: schedulable means
+-- status='online' AND NOT is_busy (draining rows also surface here so the
+-- matcher can reject them explicitly). ListAgentRuntimes stays untouched for
+-- existing callers.
+SELECT ar.*,
+    COALESCE(occ.current_occupancy, 0)::bigint AS current_occupancy,
+    COALESCE(occ.current_occupancy, 0) >= ar.max_concurrency AS is_busy
+FROM agent_runtime ar
+LEFT JOIN (
+    SELECT runtime_id, count(*) AS current_occupancy
+    FROM agent_task_queue
+    WHERE status IN ('dispatched', 'running')
+    GROUP BY runtime_id
+) occ ON occ.runtime_id = ar.id
+WHERE ar.workspace_id = $1
+ORDER BY ar.created_at ASC;
+
 -- name: GetAgentRuntime :one
 SELECT * FROM agent_runtime
 WHERE id = $1;
@@ -52,8 +77,11 @@ INSERT INTO agent_runtime (
     device_info,
     metadata,
     owner_id,
-    last_seen_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+    last_seen_at,
+    pool,
+    labels,
+    capabilities
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11, $12)
 -- Built-in runtimes carry no profile_id. The arbiter is the partial unique
 -- index from migration 121 (WHERE profile_id IS NULL); the predicate must be
 -- spelled out so Postgres selects that partial index, not the custom-runtime
@@ -62,10 +90,16 @@ ON CONFLICT (workspace_id, daemon_id, provider) WHERE profile_id IS NULL
 DO UPDATE SET
     name = EXCLUDED.name,
     runtime_mode = EXCLUDED.runtime_mode,
-    status = EXCLUDED.status,
+    -- A draining runtime stays draining across re-registration (W3): the
+    -- daemon has no say in the drain state, so the register upsert refreshes
+    -- liveness but never clears an operator-set drain.
+    status = CASE WHEN agent_runtime.status = 'draining' THEN 'draining' ELSE EXCLUDED.status END,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
+    pool = EXCLUDED.pool,
+    labels = EXCLUDED.labels,
+    capabilities = EXCLUDED.capabilities,
     last_seen_at = now(),
     updated_at = now()
 RETURNING *, (xmax = 0) AS inserted;
@@ -89,17 +123,25 @@ INSERT INTO agent_runtime (
     metadata,
     owner_id,
     profile_id,
-    last_seen_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+    last_seen_at,
+    pool,
+    labels,
+    capabilities
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13)
 ON CONFLICT (workspace_id, daemon_id, profile_id) WHERE profile_id IS NOT NULL
 DO UPDATE SET
     name = EXCLUDED.name,
     runtime_mode = EXCLUDED.runtime_mode,
     provider = EXCLUDED.provider,
-    status = EXCLUDED.status,
+    -- Same drain guard as UpsertAgentRuntime (W3): re-registration must not
+    -- overwrite an operator-set 'draining'.
+    status = CASE WHEN agent_runtime.status = 'draining' THEN 'draining' ELSE EXCLUDED.status END,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
+    pool = EXCLUDED.pool,
+    labels = EXCLUDED.labels,
+    capabilities = EXCLUDED.capabilities,
     last_seen_at = now(),
     updated_at = now()
 RETURNING *, (xmax = 0) AS inserted;
@@ -184,13 +226,56 @@ UPDATE agent_runtime
 SET last_seen_at = now()
 WHERE id = ANY(@ids::uuid[]) AND status = 'online';
 
+-- name: UpdateAgentRuntimePoolInfo :execrows
+-- Persists the daemon-advertised pool/labels/capabilities triple (W2). The
+-- heartbeat path only calls this when the advertised values differ from the
+-- stored row, so an unchanged heartbeat costs zero extra DB writes. Unlike
+-- TouchAgentRuntimeLastSeen this DOES bump updated_at: a pool-info change is
+-- a real state change, and it fires at most once per actual change.
+UPDATE agent_runtime
+SET pool = @pool,
+    labels = @labels,
+    capabilities = @capabilities,
+    updated_at = now()
+WHERE id = @id;
+
 -- name: MarkAgentRuntimeOnline :one
 -- Used on the offline→online transition (and on first heartbeat after
 -- registration). Writes status, last_seen_at, and updated_at because the
 -- status flip is a real state change and we want updated_at to reflect it.
+--
+-- Drain guard (W3): a runtime in 'draining' only gets its liveness
+-- refreshed — the heartbeat path must never flip it back to 'online'; only
+-- the undrain admin API may do that. This is also the recovery path for a
+-- draining runtime the sweeper marked offline: the next beat lands here and
+-- the row stays draining.
 UPDATE agent_runtime
-SET status = 'online', last_seen_at = now(), updated_at = now()
+SET status = CASE WHEN status = 'draining' THEN 'draining' ELSE 'online' END,
+    last_seen_at = now(), updated_at = now()
 WHERE id = $1
+RETURNING *;
+
+-- name: SetAgentRuntimeDraining :one
+-- Admin drain (W3): the runtime finishes its in-flight tasks but must not be
+-- selected for new work. Both 'online' and 'offline' may enter draining —
+-- an offline runtime that is drained stays draining when its heartbeat
+-- returns (MarkAgentRuntimeOnline guards the flip). 'draining' itself is
+-- excluded so a concurrent double-drain updates at most one row; the handler
+-- treats "no row" as "already drained" and re-reads.
+UPDATE agent_runtime
+SET status = 'draining', updated_at = now()
+WHERE id = $1 AND status != 'draining'
+RETURNING *;
+
+-- name: ClearAgentRuntimeDraining :one
+-- Admin undrain (W3): hands a draining runtime back to the pool as 'online'.
+-- If the row is genuinely dead the sweeper flips it to offline within one
+-- stale window — setting 'online' unconditionally here keeps the query (and
+-- the handler's idempotency story) simple. The status='draining' predicate
+-- makes a concurrent undrain a no-op; the handler re-reads in that case.
+UPDATE agent_runtime
+SET status = 'online', updated_at = now()
+WHERE id = $1 AND status = 'draining'
 RETURNING *;
 
 -- name: SetAgentRuntimeOffline :exec
