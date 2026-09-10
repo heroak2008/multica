@@ -63,6 +63,15 @@ func CandidateFromRow(row db.ListAgentRuntimesWithOccupancyRow) RuntimeCandidate
 			cand.Labels = labels
 		}
 	}
+	if len(row.BusinessLabels) > 0 {
+		// W11: business attributes merge over the machine labels (business
+		// wins on conflict) so a selector's requires.labels matches against
+		// both layers without knowing which one carries a key.
+		var business labelsDocument
+		if err := json.Unmarshal(row.BusinessLabels, &business); err == nil {
+			cand.Labels = MergedLabels(cand.Labels, business)
+		}
+	}
 	if len(row.Capabilities) > 0 {
 		var doc capabilitiesDocument
 		if err := json.Unmarshal(row.Capabilities, &doc); err == nil {

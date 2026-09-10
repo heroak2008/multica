@@ -1,4 +1,9 @@
-import { deriveRuntimeHealth, type RuntimeHealth } from "@multica/core/runtimes";
+import {
+  DEFAULT_RUNTIME_POOL,
+  deriveRuntimeHealth,
+  runtimePoolOrDefault,
+  type RuntimeHealth,
+} from "@multica/core/runtimes";
 import type { AgentRuntime } from "@multica/core/types";
 import { formatDeviceInfo } from "../utils";
 
@@ -28,6 +33,22 @@ export interface RuntimeMachine {
   queuedCount: number;
   providerNames: string[];
   lastSeenAt: string | null;
+  /**
+   * Distinct pools this machine's runtimes schedule from (W9), normalized
+   * and sorted. One machine normally lives in one pool; a mixed set is
+   * possible when a daemon re-registered with different pool config.
+   * Empty only for the placeholder local machine (no runtimes).
+   */
+  pools: string[];
+  /**
+   * Aggregate scheduling occupancy (W9): slots in use vs the enforced
+   * ceiling, summed across the machine's runtimes. `max` counts only
+   * runtimes that advertised a ceiling (max_concurrency > 0; 0 means the
+   * backend predates W1). Null when no runtime reported occupancy — a
+   * pre-W9 backend or the `owner=me` list — so callers render "unknown"
+   * instead of a misleading "0/0".
+   */
+  occupancy: { current: number; max: number } | null;
 }
 
 interface RuntimeMachineOptions {
@@ -63,9 +84,13 @@ interface RuntimeMachineDraft {
 
 const HEALTH_SEVERITY: Record<RuntimeHealth, number> = {
   online: 0,
-  recently_lost: 1,
-  offline: 2,
-  about_to_gc: 3,
+  // Draining ranks between online and recently_lost: the machine is alive
+  // and working, just not accepting new tasks — a deliberate operator state,
+  // less alarming than a connectivity problem.
+  draining: 1,
+  recently_lost: 2,
+  offline: 3,
+  about_to_gc: 4,
 };
 
 export function splitRuntimeName(name: string): {
@@ -144,6 +169,8 @@ function placeholderLocalMachine(
     queuedCount: 0,
     providerNames: [],
     lastSeenAt: null,
+    pools: [],
+    occupancy: null,
   };
 }
 
@@ -187,6 +214,40 @@ export function runtimeMachineCounts(machines: RuntimeMachine[]): {
   };
 }
 
+export interface RuntimeMachinePoolGroup {
+  /** Normalized pool name; "default" for the implicit baseline pool. */
+  pool: string;
+  isDefault: boolean;
+  machines: RuntimeMachine[];
+}
+
+// W9 list grouping: machines bucket by the pools their runtimes schedule
+// from. A machine whose runtimes span several pools (a daemon that
+// re-registered under different pool config) joins each pool's group — the
+// list is a browsing surface, not a claim of exclusivity. The default pool
+// renders first; inside a group the machine ordering is untouched so the
+// isCurrent → section → online sorting above stays visible.
+export function groupMachinesByPool(
+  machines: RuntimeMachine[],
+): RuntimeMachinePoolGroup[] {
+  const groups = new Map<string, RuntimeMachinePoolGroup>();
+  for (const machine of machines) {
+    const pools = machine.pools.length > 0 ? machine.pools : [DEFAULT_RUNTIME_POOL];
+    for (const pool of pools) {
+      let group = groups.get(pool);
+      if (!group) {
+        group = { pool, isDefault: pool === DEFAULT_RUNTIME_POOL, machines: [] };
+        groups.set(pool, group);
+      }
+      group.machines.push(machine);
+    }
+  }
+  return [...groups.values()].sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return a.pool.localeCompare(b.pool);
+  });
+}
+
 function finalizeRuntimeMachine(
   draft: RuntimeMachineDraft,
   options: RuntimeMachineOptions,
@@ -196,6 +257,20 @@ function finalizeRuntimeMachine(
   );
   const first = runtimes[0];
   const providerNames = Array.from(new Set(runtimes.map((r) => r.provider))).sort();
+  // W9: the pool badge reads from the runtimes' normalized pools; the
+  // "default" pool is filtered out so an all-default workspace shows no
+  // pool noise — the default is the unmarked baseline everywhere.
+  const pools = Array.from(
+    new Set(runtimes.map((r) => runtimePoolOrDefault(r))),
+  )
+    .filter((pool) => pool !== DEFAULT_RUNTIME_POOL)
+    .sort((a, b) => a.localeCompare(b));
+  // Aggregate the scheduler's occupancy view (dispatched+running vs the
+  // enforced ceiling). This is deliberately separate from the workload
+  // counts above: those count agent tasks (running+queued) from the task
+  // snapshot, while occupancy is what the pool scheduler sees — a draining
+  // runtime still shows its in-flight slots, and queued work holds none.
+  const occupancy = machineOccupancy(runtimes);
   // Device-name consolidation is only safe for the current user's own
   // local runtimes — the list spans the whole workspace, so a host-name
   // match alone could claim another member's identically-named machine.
@@ -264,7 +339,35 @@ function finalizeRuntimeMachine(
     queuedCount: workload.queuedCount,
     providerNames,
     lastSeenAt: latestLastSeenAt(runtimes),
+    pools,
+    occupancy,
   };
+}
+
+// Sum of the machine's scheduling occupancy. Returns null unless at least
+// one runtime reported a current_occupancy — "no data" must not collapse
+// into "0 / 0 in flight", which reads as a verified idle machine. Runtimes
+// without a ceiling (max_concurrency 0/absent, pre-W1 rows) contribute
+// their current count but nothing to `max`.
+function machineOccupancy(
+  runtimes: AgentRuntime[],
+): { current: number; max: number } | null {
+  let sawOccupancy = false;
+  let current = 0;
+  let max = 0;
+  for (const runtime of runtimes) {
+    const value = runtime.current_occupancy;
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    sawOccupancy = true;
+    current += Math.max(0, Math.floor(value));
+    if (
+      typeof runtime.max_concurrency === "number" &&
+      runtime.max_concurrency > 0
+    ) {
+      max += runtime.max_concurrency;
+    }
+  }
+  return sawOccupancy ? { current, max } : null;
 }
 
 function runtimeMachineId(runtime: AgentRuntime): string {

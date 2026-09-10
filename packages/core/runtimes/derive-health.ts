@@ -15,6 +15,12 @@ const ABOUT_TO_GC_THRESHOLD_MS = 6 * 24 * 3600 * 1000; // 6 days
 export function deriveRuntimeHealth(runtime: AgentRuntime, now: number): RuntimeHealth {
   if (runtime.status === "online") return "online";
 
+  // Draining (W3) is a live, operator-set state: the daemon still heartbeats
+  // and in-flight tasks still run, so it must not be bucketed by last_seen_at
+  // like the offline flavors. A drained runtime whose daemon dies keeps
+  // showing "draining" — the sweeper never rewrites the persisted status.
+  if (runtime.status === "draining") return "draining";
+
   // No last_seen timestamp ever recorded — treat as long-offline. This is
   // an unusual case (the back-end always sets last_seen_at on register),
   // but defending against it keeps the UI from crashing on legacy rows.

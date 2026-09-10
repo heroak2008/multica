@@ -58,8 +58,55 @@ export function useUpdateRuntime(wsId: string) {
         // Empty string clears the custom name; omit to leave unchanged.
         custom_name?: string;
         apply_to_machine?: boolean;
+        business_labels?: Record<string, string>;
       };
     }) => api.updateRuntime(runtimeId, patch),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}
+
+// useUpdateRuntimeBusinessLabels replaces the server-owned business-attribute
+// layer on a runtime (W11). The PATCH sends the whole document — an empty
+// object clears it — and the settled invalidation refreshes the detail page
+// and the list (which shows business labels in the pool section).
+export function useUpdateRuntimeBusinessLabels(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      runtimeId,
+      businessLabels,
+    }: {
+      runtimeId: string;
+      businessLabels: Record<string, string>;
+    }) => api.updateRuntime(runtimeId, { business_labels: businessLabels }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}
+
+// W9 drain/undrain. Both are idempotent server-side, so no optimistic patch:
+// the server's returned row is authoritative and the settled invalidation
+// refreshes the list, the machine grouping and the occupancy readout. The
+// server also broadcasts daemon:register(action=update), so OTHER clients
+// refresh through the existing WS subscription without a runtime:updated
+// event (deliberate W9 scope cut — see the delivery report).
+export function useDrainRuntime(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runtimeId: string) => api.drainRuntime(runtimeId),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
+    },
+  });
+}
+
+export function useUndrainRuntime(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runtimeId: string) => api.undrainRuntime(runtimeId),
     onSettled: () => {
       qc.invalidateQueries({ queryKey: runtimeKeys.all(wsId) });
     },

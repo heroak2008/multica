@@ -239,6 +239,18 @@ SET pool = @pool,
     updated_at = now()
 WHERE id = @id;
 
+-- name: UpdateAgentRuntimeBusinessLabels :one
+-- Persists the server-owned business-attribute layer (W11). This is the ONLY
+-- write path for business_labels: the daemon register/heartbeat queries above
+-- deliberately exclude the column so a heartbeat can never clobber an
+-- operator-set attribute. An empty object clears the layer. Gated at the
+-- handler by canEditRuntime, same as visibility/custom_name.
+UPDATE agent_runtime
+SET business_labels = @business_labels,
+    updated_at = now()
+WHERE id = @id
+RETURNING *;
+
 -- name: MarkAgentRuntimeOnline :one
 -- Used on the offline→online transition (and on first heartbeat after
 -- registration). Writes status, last_seen_at, and updated_at because the

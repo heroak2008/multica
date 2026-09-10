@@ -68,7 +68,14 @@ export interface RuntimeDevice {
   runtime_mode: AgentRuntimeMode;
   provider: string;
   launch_header: string;
-  status: "online" | "offline";
+  /**
+   * "draining" (W3) is the operator-set "finish in-flight work, take nothing
+   * new" state; it is persisted and survives daemon reconnects. "busy" is
+   * deliberately NOT a stored status — it is derived server-side from
+   * occupancy vs max_concurrency. Older backends never send "draining", so
+   * consumers predating W3 simply never see it.
+   */
+  status: "online" | "offline" | "draining";
   device_info: string;
   metadata: Record<string, unknown>;
   owner_id: string | null;
@@ -82,6 +89,58 @@ export interface RuntimeDevice {
    * a missing value as `null` (built-in).
    */
   profile_id?: string | null;
+  /**
+   * Pool the runtime schedules from (W1/W9). Older backends omit the field;
+   * consumers must default to "default" — use runtimePoolOrDefault so the
+   * fallback lives in one place.
+   */
+  pool?: string;
+  /**
+   * Daemon-advertised scheduling labels (W2). Hard constraints a task's
+   * runtime_selector may require as a subset. Older backends omit the field;
+   * default to `{}`.
+   */
+  labels?: Record<string, string>;
+  /**
+   * Daemon-advertised scheduling capabilities (W2): `tools` maps a tool name
+   * to a version string or `true` (present, version unknown), `actions`
+   * lists the capability verbs the daemon claims. Strictly separate from
+   * protocol capability negotiation. Older backends omit the field.
+   */
+  capabilities?: {
+    tools?: Record<string, string | boolean>;
+    actions?: string[];
+    [key: string]: unknown;
+  };
+  /**
+   * Concurrency ceiling the scheduler enforces for this runtime (W1).
+   * 0 means "unknown" (backend predates W1); occupancy display treats it
+   * as unavailable rather than as a ceiling of zero.
+   */
+  max_concurrency?: number;
+  /**
+   * Occupancy — dispatched + running tasks currently holding a slot (W3
+   * read-side busy derivation; queued tasks do not consume a slot). Absent
+   * when the backend predates W9 or the read path has no occupancy join
+   * (the `owner=me` list); treat as unknown, never as 0-known.
+   */
+  current_occupancy?: number | null;
+  /**
+   * Execution-channel type (W11). "cli" — the daemon spawns the agent
+   * process locally — is the only executable kind today; "server" and
+   * "rest_agent" are P2 placeholders. Server-driven enum: backends predating
+   * W11 omit the field and future kinds may appear before the client knows
+   * them, so consumers must normalize with runtimeKindOrDefault and render
+   * an exhaustive switch with a default branch.
+   */
+  runtime_kind?: string;
+  /**
+   * Server-owned business attributes (W11), edited via PATCH — the daemon
+   * never writes them, so they survive heartbeats. At match time they merge
+   * over `labels` (business wins on key conflict). Older backends omit the
+   * field; default to `{}`.
+   */
+  business_labels?: Record<string, string>;
   last_seen_at: string | null;
   created_at: string;
   updated_at: string;

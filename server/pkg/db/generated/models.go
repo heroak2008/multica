@@ -84,6 +84,8 @@ type AgentRuntime struct {
 	Labels         []byte             `json:"labels"`
 	Capabilities   []byte             `json:"capabilities"`
 	MaxConcurrency int32              `json:"max_concurrency"`
+	RuntimeKind    string             `json:"runtime_kind"`
+	BusinessLabels []byte             `json:"business_labels"`
 }
 
 type AgentSkill struct {

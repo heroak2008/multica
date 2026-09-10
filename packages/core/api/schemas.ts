@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type {
   Agent,
+  AgentRuntime,
   AgentTemplate,
   AgentTemplateSummary,
   AgentBuilderSession,
@@ -575,6 +576,91 @@ const RuntimeUsageByHourSchema = z.object({
 }).loose();
 
 export const RuntimeUsageByHourListSchema = z.array(RuntimeUsageByHourSchema);
+
+// ---------------------------------------------------------------------------
+// Runtime list (`GET /api/runtimes`). The response is a bare array of runtime
+// rows; this schema is the W9 contract that gates it through
+// parseWithFallback. Lenient by design (CLAUDE.md API Compatibility): the
+// pool scheduling fields are additive, so a backend predating W9 must parse —
+// pool defaults to "default", labels/capabilities/tools/actions to empty,
+// occupancy to undefined ("not reported"). Each new field degrades on its
+// own so one malformed value cannot blank the whole runtime list.
+// ---------------------------------------------------------------------------
+
+// tools maps a tool name to a version string or `true` (present, version
+// unknown — the daemon's capability probe could not read a version).
+const RuntimeCapabilitiesToolsSchema = z.record(
+  z.string(),
+  z.union([z.string(), z.boolean()]),
+);
+
+export const RuntimeCapabilitiesSchema = z
+  .object({
+    tools: RuntimeCapabilitiesToolsSchema.optional().catch({}),
+    actions: z.array(z.string()).optional().catch([]),
+  })
+  .loose();
+
+export const AgentRuntimeSchema = z
+  .object({
+    id: z.string(),
+    workspace_id: z.string().default(""),
+    daemon_id: z.string().nullable().default(null),
+    name: z.string().default(""),
+    custom_name: z.string().nullable().optional(),
+    runtime_mode: z.string().default("local"),
+    provider: z.string().default(""),
+    launch_header: z.string().default(""),
+    status: z.string().default("offline"),
+    device_info: z.string().default(""),
+    metadata: z.record(z.string(), z.unknown()).default({}),
+    owner_id: z.string().nullable().default(null),
+    visibility: z.string().default("private"),
+    profile_id: z.string().nullable().optional(),
+    // W9 pool scheduling fields. `.catch(undefined)` per field so a wrong-typed
+    // value (e.g. labels as an array) degrades that field to "absent" instead
+    // of failing the whole row — the runtime must still render.
+    pool: z.string().optional().catch(undefined),
+    labels: z.record(z.string(), z.string()).optional().catch(undefined),
+    capabilities: RuntimeCapabilitiesSchema.optional().catch(undefined),
+    max_concurrency: z.number().optional().catch(undefined),
+    current_occupancy: z.number().nullable().optional().catch(undefined),
+    // W11 fields. runtime_kind is a server-driven enum ("cli" | "server" |
+    // "rest_agent" today) parsed as a plain string so an unknown future kind
+    // survives — the UI renders it via an exhaustive switch with a default
+    // branch. business_labels is the server-owned layer (PATCH-only writes).
+    runtime_kind: z.string().optional().catch(undefined),
+    business_labels: z.record(z.string(), z.string()).optional().catch(undefined),
+    last_seen_at: z.string().nullable().default(null),
+    created_at: z.string().default(""),
+    updated_at: z.string().default(""),
+  })
+  .loose();
+
+export const AgentRuntimeListSchema = z.array(AgentRuntimeSchema);
+
+// Fallback for single-runtime endpoints (drain/undrain). parseWithFallback
+// anchors the return type to this, so it must satisfy the full RuntimeDevice
+// contract. An all-empty runtime is never rendered as data — callers treat
+// status "offline" + empty id as "refresh failed, the list revalidates".
+export const EMPTY_AGENT_RUNTIME: AgentRuntime = {
+  id: "",
+  workspace_id: "",
+  daemon_id: null,
+  name: "",
+  runtime_mode: "local",
+  provider: "",
+  launch_header: "",
+  status: "offline",
+  device_info: "",
+  metadata: {},
+  owner_id: null,
+  visibility: "private",
+  last_seen_at: null,
+  created_at: "",
+  updated_at: "",
+};
+
 
 // ---------------------------------------------------------------------------
 // Agent task responses. The base object stays loose so daemon/runtime fields

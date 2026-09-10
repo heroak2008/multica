@@ -150,6 +150,8 @@ import { createRequestId } from "../utils";
 import { getCurrentSlug } from "../platform/workspace-storage";
 import { parseWithFallback } from "./schema";
 import {
+  AgentRuntimeSchema,
+  AgentRuntimeListSchema,
   AgentTaskListSchema,
   AgentTemplateSchema,
   AgentTemplateSummaryListSchema,
@@ -167,6 +169,7 @@ import {
   DashboardRunTimeDailyListSchema,
   DashboardUsageByAgentListSchema,
   DashboardUsageDailyListSchema,
+  EMPTY_AGENT_RUNTIME,
   EMPTY_AGENT_TEMPLATE_DETAIL,
   EMPTY_AGENT_TEMPLATE_SUMMARY_LIST,
   EMPTY_APP_CONFIG,
@@ -982,7 +985,34 @@ export class ApiClient {
     const search = new URLSearchParams();
     if (params?.workspace_id) search.set("workspace_id", params.workspace_id);
     if (params?.owner) search.set("owner", params.owner);
-    return this.fetch(`/api/runtimes?${search}`);
+    const raw = await this.fetch<unknown>(`/api/runtimes?${search}`);
+    return parseWithFallback(raw, AgentRuntimeListSchema, [], {
+      endpoint: "GET /api/runtimes",
+    });
+  }
+
+  // Drain (W3/W9): the runtime finishes in-flight tasks but the scheduler
+  // stops giving it new work. Idempotent — repeating on a draining runtime
+  // is a 200 no-op. Owner-or-admin gated server-side (canEditRuntime).
+  async drainRuntime(runtimeId: string): Promise<AgentRuntime> {
+    const raw = await this.fetch<unknown>(`/api/runtimes/${runtimeId}/drain`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, AgentRuntimeSchema, EMPTY_AGENT_RUNTIME, {
+      endpoint: "POST /api/runtimes/:id/drain",
+    });
+  }
+
+  // Undrain (W3/W9): hands a draining runtime back to the pool. The server
+  // lands it on 'online'; its sweeper corrects a genuinely dead daemon to
+  // 'offline' within one stale window. Idempotent.
+  async undrainRuntime(runtimeId: string): Promise<AgentRuntime> {
+    const raw = await this.fetch<unknown>(`/api/runtimes/${runtimeId}/undrain`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, AgentRuntimeSchema, EMPTY_AGENT_RUNTIME, {
+      endpoint: "POST /api/runtimes/:id/undrain",
+    });
   }
 
   async listCloudRuntimeNodes(
@@ -1191,6 +1221,11 @@ export class ApiClient {
       custom_name?: string;
       /** Apply custom_name to every runtime on the same machine. */
       apply_to_machine?: boolean;
+      /**
+       * Server-owned business attributes (W11). Pass `{}` to clear, omit to
+       * leave unchanged; the backend treats a JSON `null` as "no change".
+       */
+      business_labels?: Record<string, string>;
     },
   ): Promise<AgentRuntime> {
     return this.fetch(`/api/runtimes/${runtimeId}`, {
