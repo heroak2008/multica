@@ -421,7 +421,7 @@ func TestDrillLateFailReportDoesNotDisturbRecovery(t *testing.T) {
 	// CompleteTask: the row's status guard (status IN dispatched/running/
 	// waiting_local_directory) matches nothing, the caller gets the existing
 	// terminal row back, and NO state is rewritten.
-	lateFailed, err := svc.FailTask(ctx, util.MustParseUUID(taskID), "agent exploded late", "late-session", "/tmp/late", "", "agent_error", false, "")
+	lateFailed, err := svc.FailTask(ctx, util.MustParseUUID(taskID), "agent exploded late", "late-session", "/tmp/late", "agent_error")
 	if err != nil {
 		t.Fatalf("late FailTask returned error: %v (idempotent no-op expected)", err)
 	}

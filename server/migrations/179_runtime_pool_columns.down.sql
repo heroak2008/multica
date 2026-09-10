@@ -29,3 +29,13 @@ ALTER TABLE agent_runtime
     DROP COLUMN IF EXISTS labels,
     DROP COLUMN IF EXISTS capabilities,
     DROP COLUMN IF EXISTS max_concurrency;
+
+-- runtime_id nullability is only exercised by pool tasks (runtime_id NULL with
+-- pool/runtime_selector set) or unbound agents; the guard above refuses to roll
+-- back when any pool task exists. Restoring NOT NULL here can only run when
+-- every remaining row still carries a runtime.
+ALTER TABLE agent_task_queue
+    ALTER COLUMN runtime_id SET NOT NULL;
+
+ALTER TABLE agent
+    ALTER COLUMN runtime_id SET NOT NULL;

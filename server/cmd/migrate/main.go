@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -26,9 +27,137 @@ import (
 // retry the hook + migration.
 type preMigrationHook func(ctx context.Context, pool *pgxpool.Pool) error
 
-// preMigrationHooks wires migration version → hook. The version key is
-// the file basename without the `.up.sql` suffix, matching what
-// `migrations.ExtractVersion` returns.
+// concurrentIndexCleanups maps a migration version to the index it builds with
+// CREATE INDEX CONCURRENTLY. Every entry gets an invalid-index cleanup hook, so
+// an interrupted build cannot be mistaken for success on retry.
+//
+// The mapping is data rather than individual hand-written hook registrations so a
+// test can check each entry against the index its migration file actually
+// creates — a typo here would be invisible at runtime, because a hook that names
+// a nonexistent index is a silent no-op.
+//
+// The hazard: an interrupted concurrent build leaves an INVALID index of the
+// same name, `IF NOT EXISTS` then skips the rebuild, the runner records the
+// migration as applied, and the queries that need the index silently stay on a
+// full scan. The map is total — every up migration that builds an index
+// concurrently is listed, and registering an already-applied historical
+// migration costs one to_regclass lookup each, only on a database where it is
+// still pending.
+var concurrentIndexCleanups = map[string]string{
+	"035_task_queue_issue_id_index":                 "idx_agent_task_queue_issue_id",
+	"067_task_queue_claim_candidate_index":          "idx_agent_task_queue_claim_candidates",
+	"074_task_usage_updated_at_index":               "idx_task_usage_updated_at",
+	"075_task_usage_created_at_index":               "idx_task_usage_created_at",
+	"078_task_usage_created_at_legacy_index":        "idx_task_usage_created_at_legacy",
+	"080_agent_task_queue_queued_index":             "idx_agent_task_queue_queued_created_at",
+	"106_member_user_workspace_index":               "idx_member_user_workspace",
+	"114_agent_task_queue_running_started_at_index": "idx_agent_task_queue_running_started_at",
+	"115_agent_runtime_last_seen_at_index":          "idx_agent_runtime_last_seen_at",
+	"119_user_created_at_index":                     "idx_user_created_at",
+	"125_agent_task_queue_dispatched_prepare_index": "idx_agent_task_queue_dispatched_prepare",
+	"135_comment_workspace_index":                   "idx_comment_workspace",
+	"138_issue_title_trgm_index":                    "idx_issue_title_trgm",
+	"139_issue_description_trgm_index":              "idx_issue_description_trgm",
+	"140_comment_content_trgm_index":                "idx_comment_content_trgm",
+	"141_project_title_trgm_index":                  "idx_project_title_trgm",
+	"142_project_description_trgm_index":            "idx_project_description_trgm",
+	"143_agent_task_queue_chat_pending_v2":          "idx_agent_task_queue_chat_pending_v2",
+	"153_chat_pinned_agent_user_ws_index":           "idx_chat_pinned_agent_user_ws",
+	"156_chat_session_pinned_index":                 "idx_chat_session_pinned",
+	"160_chat_message_input_owner_index":            "idx_chat_message_input_owner",
+	"165_attachment_task_id_index":                  "idx_attachment_task",
+	"167_resource_label_namespace_index":            "issue_label_workspace_type_name_lower_idx",
+	"168_resource_label_type_index":                 "issue_label_workspace_type_idx",
+	"169_agent_label_lookup_index":                  "agent_to_label_label_idx",
+	"170_skill_label_lookup_index":                  "skill_to_label_label_idx",
+	"172_agent_system_identity_index":               "agent_system_identity_unique",
+	"177_autopilot_run_webhook_delivery_index":      "uq_autopilot_run_webhook_delivery",
+	"178_webhook_delivery_queue_index":              "idx_webhook_delivery_queue",
+	"180_runtime_pool_lookup_index":                 "idx_agent_runtime_pool_status",
+	"181_task_pool_queue_index":                     "idx_agent_task_queue_pool_queued",
+	"184_task_lease_expiry_index":                   "idx_agent_task_queue_lease_expiry",
+}
+
+// concurrentDownIndexCleanups covers every migration whose down direction
+// rebuilds an index with CREATE INDEX CONCURRENTLY. An interrupted rollback
+// can leave an INVALID relation behind. IF NOT EXISTS would then silently skip
+// the retry, while a bare CREATE would stay wedged on "already exists"; both
+// cases need direction-specific cleanup before the rollback can retry safely.
+var concurrentDownIndexCleanups = map[string]string{
+	"144_drop_agent_task_queue_chat_pending_v1": "idx_agent_task_queue_chat_pending",
+	"171_drop_legacy_label_namespace_index":     "issue_label_workspace_name_lower_idx",
+}
+
+var preMigrationHooks = func() map[string]preMigrationHook {
+	hooks := map[string]preMigrationHook{
+		"103_drop_legacy_daily_rollups": runTaskUsageHourlyHook,
+	}
+	for version, index := range concurrentIndexCleanups {
+		hooks[version] = cleanupInvalidConcurrentIndexHook(index)
+	}
+	return hooks
+}()
+
+var preRollbackHooks = func() map[string]preMigrationHook {
+	hooks := make(map[string]preMigrationHook, len(concurrentDownIndexCleanups))
+	for version, index := range concurrentDownIndexCleanups {
+		hooks[version] = cleanupInvalidConcurrentIndexHook(index)
+	}
+	return hooks
+}()
+
+func hooksForDirection(direction string) map[string]preMigrationHook {
+	switch direction {
+	case "up":
+		return preMigrationHooks
+	case "down":
+		return preRollbackHooks
+	default:
+		return nil
+	}
+}
+
+// cleanupInvalidConcurrentIndexHook removes an INVALID index left by an
+// interrupted or failed CREATE INDEX CONCURRENTLY before the migration retries.
+// Without this guard, CREATE INDEX ... IF NOT EXISTS would treat the leftover
+// relation as success and allow a later migration to drop the still-valid old
+// index. Non-index relations fail closed instead of being dropped implicitly.
+func cleanupInvalidConcurrentIndexHook(indexRegclass string) preMigrationHook {
+	return func(ctx context.Context, pool *pgxpool.Pool) error {
+		var schemaName, relationName string
+		var isIndex, isValid bool
+		err := pool.QueryRow(ctx, `
+			SELECT n.nspname, c.relname, c.relkind = 'i', COALESCE(i.indisvalid, FALSE)
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			LEFT JOIN pg_index i ON i.indexrelid = c.oid
+			WHERE c.oid = to_regclass($1)
+		`, indexRegclass).Scan(&schemaName, &relationName, &isIndex, &isValid)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect concurrent index %q: %w", indexRegclass, err)
+		}
+		if !isIndex {
+			return fmt.Errorf("relation %q exists but is not an index", indexRegclass)
+		}
+		if isValid {
+			return nil
+		}
+
+		qualifiedName := pgx.Identifier{schemaName, relationName}.Sanitize()
+		if _, err := pool.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+qualifiedName); err != nil {
+			return fmt.Errorf("drop invalid concurrent index %s: %w", qualifiedName, err)
+		}
+		slog.Warn("removed invalid index before migration retry", "index", qualifiedName)
+		return nil
+	}
+}
+
+// preMigrationHooks (built above over concurrentIndexCleanups) wires migration
+// version → hook. The version key is the file basename without the `.up.sql`
+// suffix, matching what `migrations.ExtractVersion` returns.
 //
 // MUL-2957: the v0.3.4 → current direct-upgrade path needs the hourly
 // rollup seeded BEFORE migration 103 evaluates its fail-closed lag
@@ -37,9 +166,6 @@ type preMigrationHook func(ctx context.Context, pool *pgxpool.Pool) error
 // can advance the watermark. The hook runs the same idempotent
 // monthly-slice backfill that
 // `cmd/backfill_task_usage_hourly` exposes to operators.
-var preMigrationHooks = map[string]preMigrationHook{
-	"103_drop_legacy_daily_rollups": runTaskUsageHourlyHook,
-}
 
 func runTaskUsageHourlyHook(ctx context.Context, pool *pgxpool.Pool) error {
 	res, err := taskusagebackfill.Hook(ctx, pool, taskusagebackfill.HookOptions{})
@@ -144,7 +270,7 @@ func main() {
 	if err := runMigrations(ctx, pool, runOptions{
 		Direction: direction,
 		Files:     files,
-		Hooks:     preMigrationHooks,
+		Hooks:     hooksForDirection(direction),
 	}); err != nil {
 		slog.Error("migration run failed", "error", err)
 		os.Exit(1)

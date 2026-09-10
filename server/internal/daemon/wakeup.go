@@ -281,9 +281,17 @@ func (d *Daemon) sendWSHeartbeats(ctx context.Context, runtimeIDs []string, writ
 		if ctx.Err() != nil {
 			return
 		}
+		payload := protocol.DaemonHeartbeatRequestPayload{RuntimeID: rid, SupportsBatchImport: true}
+		// W2 pool-scheduling triple; omitted by old daemons, ignored by old
+		// servers.
+		if d.poolInfo != nil {
+			payload.Pool = d.poolInfo.Pool
+			payload.Labels = d.poolInfo.Labels
+			payload.Capabilities = d.poolInfo.Capabilities
+		}
 		frame, err := json.Marshal(protocol.Message{
 			Type:    protocol.EventDaemonHeartbeat,
-			Payload: marshalRaw(protocol.DaemonHeartbeatRequestPayload{RuntimeID: rid, SupportsBatchImport: true}),
+			Payload: marshalRaw(payload),
 		})
 		if err != nil {
 			d.logger.Debug("ws heartbeat marshal failed", "error", err, "runtime_id", rid)

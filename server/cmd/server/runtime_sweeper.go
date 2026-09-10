@@ -68,6 +68,11 @@ const (
 	// ticks and 500 rows/tick we drain 60k rows/hour worst case — plenty
 	// of headroom for the documented backlog without monopolising DB CPU.
 	queuedExpireBatchSize = 500
+	// leaseExpireBatchSize caps how many lease-expired tasks a single sweeper
+	// tick transitions to failed. A fleet-wide daemon outage can lapse many
+	// leases at once; the cap keeps each tick's transaction short and drains
+	// the rest on subsequent 30s ticks (same contract as queuedExpireBatchSize).
+	leaseExpireBatchSize = 500
 )
 
 // runRuntimeSweeper periodically marks runtimes as offline if their
@@ -92,6 +97,7 @@ func runRuntimeSweeper(ctx context.Context, queries *db.Queries, liveness handle
 		case <-ticker.C:
 			sweepStaleRuntimes(ctx, queries, liveness, taskSvc, bus)
 			sweepStaleTasks(ctx, queries, taskSvc, bus)
+			maybeSweepExpiredTaskLeases(ctx, queries, taskSvc)
 			sweepExpiredQueuedTasks(ctx, queries, taskSvc)
 			gcRuntimes(ctx, queries, bus)
 		}
@@ -276,6 +282,38 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 	}
 
 	slog.Info("task sweeper: failed stale tasks", "count", len(failedTasks))
+	taskSvc.CaptureLeaseExpiredTasks(ctx, failedTasks)
+	taskSvc.HandleFailedTasks(ctx, failedTasks)
+}
+
+// maybeSweepExpiredTaskLeases is the W4 (MULTICA_LEASE_V2) sweeper branch:
+// fails dispatched/running tasks whose execution lease lapsed — i.e. the
+// owning daemon stopped renewing without reporting a terminal state (crash,
+// partition, wedged renewal loop). Unlike the FailStaleTasks wall-clock
+// backstop this fires on the LEASE, so it works even while the runtime row
+// still heartbeats (a live daemon can lose a single task's renewal loop).
+//
+// Failed rows go through the existing HandleFailedTasks → MaybeRetryFailedTask
+// machinery (failure_reason='lease_expired' is a retryable reason), so the
+// task requeues within its attempt/max_attempts budget and any healthy
+// runtime can pick the retry up; an exhausted task stays failed permanently.
+//
+// The flag check lives here (not in the tick) so the flag-off no-op is
+// testable: flag off → no query issued, rows with lapsed leases untouched.
+func maybeSweepExpiredTaskLeases(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService) {
+	if !service.LeaseV2Enabled() {
+		return
+	}
+	failedTasks, err := queries.FailExpiredLeaseTasks(ctx, leaseExpireBatchSize)
+	if err != nil {
+		slog.Warn("task sweeper: failed to reap expired task leases", "error", err)
+		return
+	}
+	if len(failedTasks) == 0 {
+		return
+	}
+
+	slog.Info("task sweeper: failed lease-expired tasks", "count", len(failedTasks))
 	taskSvc.CaptureLeaseExpiredTasks(ctx, failedTasks)
 	taskSvc.HandleFailedTasks(ctx, failedTasks)
 }

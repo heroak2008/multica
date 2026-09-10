@@ -193,7 +193,6 @@ type drillTaskState struct {
 	attempt      int32
 	maxAttempts  int32
 	parentTaskID *string
-	retryOfID    *string
 	leased       bool
 }
 
@@ -204,11 +203,11 @@ func (f *recoveryDrillFixture) taskState(t *testing.T, taskID string) drillTaskS
 		SELECT status, COALESCE(failure_reason, ''),
 		       runtime_id::text, pool,
 		       attempt, max_attempts,
-		       parent_task_id::text, retry_of_task_id::text,
+		       parent_task_id::text,
 		       lease_expires_at IS NOT NULL OR lease_owner_runtime_id IS NOT NULL
 		FROM agent_task_queue WHERE id = $1
 	`, taskID).Scan(&s.status, &s.reason, &s.runtimeID, &s.pool,
-		&s.attempt, &s.maxAttempts, &s.parentTaskID, &s.retryOfID, &s.leased); err != nil {
+		&s.attempt, &s.maxAttempts, &s.parentTaskID, &s.leased); err != nil {
 		t.Fatalf("load task %s: %v", taskID, err)
 	}
 	return s
@@ -275,8 +274,8 @@ func TestDrillDaemonVanishesPoolTaskRequeuedToAnotherRuntime(t *testing.T) {
 	if child.attempt != 2 || child.maxAttempts != 2 {
 		t.Fatalf("retry child attempt/max = %d/%d, want 2/2", child.attempt, child.maxAttempts)
 	}
-	if child.retryOfID == nil || *child.retryOfID != taskID {
-		t.Fatalf("retry child retry_of_task_id = %v, want %s", child.retryOfID, taskID)
+	if child.parentTaskID == nil || *child.parentTaskID != taskID {
+		t.Fatalf("retry child parent_task_id = %v, want %s", child.parentTaskID, taskID)
 	}
 	if child.leased {
 		t.Fatal("retry child must not inherit lease columns; the next claim re-stamps them")
@@ -352,13 +351,13 @@ func TestDrillDaemonHangsLateCompleteIsIdempotent(t *testing.T) {
 	if _, err := taskSvc.StartTask(ctx, claimed.ID); err != nil {
 		t.Fatalf("start retry: %v", err)
 	}
-	if _, err := taskSvc.CompleteTask(ctx, claimed.ID, []byte(`{"output":"real result"}`), "", "", "", false, ""); err != nil {
+	if _, err := taskSvc.CompleteTask(ctx, claimed.ID, []byte(`{"output":"real result"}`), "", ""); err != nil {
 		t.Fatalf("complete retry: %v", err)
 	}
 
 	// The hung daemon A wakes and reports ITS (already reaped) run complete.
 	// Idempotent-success contract: no error to the daemon, no state change.
-	if _, err := taskSvc.CompleteTask(ctx, util.MustParseUUID(taskID), []byte(`{"output":"late duplicate"}`), "", "", "", false, ""); err != nil {
+	if _, err := taskSvc.CompleteTask(ctx, util.MustParseUUID(taskID), []byte(`{"output":"late duplicate"}`), "", ""); err != nil {
 		t.Fatalf("late CompleteTask returned error: %v", err)
 	}
 

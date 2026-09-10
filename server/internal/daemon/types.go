@@ -67,6 +67,13 @@ type Task struct {
 	// regardless of task kind so the daemon can inject `## Workspace Context`
 	// into the brief. Empty when the owner hasn't set one.
 	WorkspaceContext         string                `json:"workspace_context,omitempty"`
+	// LeaseExpiresAt (W4, MULTICA_LEASE_V2) mirrors the server's claim-time
+	// execution-lease expiry. Presence is the negotiation signal: the daemon
+	// renews the lease every ~30s for the task's whole dispatched→running
+	// lifetime via the lease extend call. Empty on flag-off servers, which
+	// run the legacy timeout-only path — the daemon must NOT start a renewal
+	// loop then.
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
 	ThreadName               string                `json:"thread_name,omitempty"` // semantic title for provider-native session/thread history
 	Agent                    *AgentData            `json:"agent,omitempty"`
 	ConnectedApps            []ConnectedAppData    `json:"connected_apps,omitempty"` // per-run app capabilities mounted through runtime MCP overlays

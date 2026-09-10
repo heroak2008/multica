@@ -27,3 +27,20 @@ ALTER TABLE agent_runtime
 ALTER TABLE agent_task_queue
     ADD COLUMN IF NOT EXISTS runtime_selector JSONB,
     ADD COLUMN IF NOT EXISTS pool TEXT;
+
+-- Pool tasks carry no static runtime binding: they declare pool/runtime_selector
+-- and are assigned a runtime only at claim time, so runtime_id must be
+-- nullable. In main this nullability arrived with migration 251 (agent unbind);
+-- v0.4.1 predates 251 and still has runtime_id NOT NULL, so the pool feature
+-- needs it dropped here.
+ALTER TABLE agent_task_queue
+    ALTER COLUMN runtime_id DROP NOT NULL;
+
+-- Same 251 nullability for the agent side: a pool-scheduled agent is described
+-- by its runtime's pool membership, and the W6 fixture models excluded agents
+-- as unbound (runtime_id NULL). The Go model already treats agent.runtime_id as
+-- pgtype.UUID (nullable), so this catalog change matches the code that already
+-- exists. agent_task_queue.agent_id stays NOT NULL — a pool task always targets
+-- a concrete agent.
+ALTER TABLE agent
+    ALTER COLUMN runtime_id DROP NOT NULL;

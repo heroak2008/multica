@@ -122,6 +122,14 @@ type WorkspaceSetRefreshNotifier interface {
 	NotifyWorkspacesChanged(userID string)
 }
 
+// scheduler returns the TaskScheduler seam over TaskService (W7). Today the
+// only implementation is the Postgres-backed adapter that delegates straight
+// back to TaskService; the accessor exists so call sites depend on the
+// interface and a future implementation can be swapped here, in one place.
+func (h *Handler) scheduler() service.TaskScheduler {
+	return h.TaskService.Scheduler()
+}
+
 type Handler struct {
 	Queries                *db.Queries
 	DB                     dbExecutor

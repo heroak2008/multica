@@ -74,12 +74,12 @@ func seedDrillRetryRow(t *testing.T, ctx context.Context, agentID, issueID, dead
 		INSERT INTO agent_task_queue (
 			agent_id, issue_id, status, priority, context,
 			pool, runtime_selector, attempt, max_attempts,
-			parent_task_id, retry_of_task_id,
+			parent_task_id,
 			session_id, work_dir
 		)
 		VALUES ($1, $2, 'queued', 0, '{}'::jsonb,
 			'w10drillh', '{"pool":"w10drillh"}'::jsonb, $4, $5,
-			$3, $3,
+			$3,
 			$6, $7)
 		RETURNING id
 	`, agentID, issueID, deadTaskID, attempt, maxAttempts, sessionID, workDir).Scan(&id); err != nil {

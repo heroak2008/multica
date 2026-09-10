@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,6 +195,72 @@ type DaemonRegisterRequest struct {
 		CommandName string `json:"command_name"`
 		Reason      string `json:"reason"`
 	} `json:"failed_profiles"`
+	// Pool/Labels/Capabilities are the optional W2 pool-scheduling triple.
+	// Old daemons omit them and the upsert lands on the column defaults
+	// ('default' / '{}' / '{}'); this server ignores nothing, but an OLD
+	// server receiving them from a new daemon drops the unknown keys.
+	// Capabilities is the scheduling capabilities document (tools/actions)
+	// — distinct from the protocol capabilities in X-Client-Capabilities
+	// (design doc D3).
+	Pool         string            `json:"pool,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
+}
+
+// runtimePoolInfo is the normalized pool/labels/capabilities triple carried
+// by daemon register and heartbeat requests (W2). Labels and Capabilities
+// are normalized JSON documents, never nil.
+type runtimePoolInfo struct {
+	Pool         string
+	Labels       []byte
+	Capabilities []byte
+}
+
+// normalizePoolInfo builds the runtimePoolInfo for a request. An empty pool
+// means the daemon did not advertise the triple (pre-W2 daemon) and returns
+// nil — callers then leave the stored columns untouched. An invalid
+// capabilities document rejects the whole triple (returns nil, false) so a
+// malformed document can never clobber a good one.
+func normalizePoolInfo(pool string, labels map[string]string, capabilities json.RawMessage) (*runtimePoolInfo, bool) {
+	pool = strings.TrimSpace(pool)
+	if pool == "" {
+		return nil, false
+	}
+	labelsJSON := []byte("{}")
+	if labels != nil {
+		// A map[string]string marshal cannot fail.
+		labelsJSON, _ = json.Marshal(labels)
+	}
+	capabilitiesJSON := []byte("{}")
+	if len(capabilities) > 0 {
+		if !json.Valid(capabilities) {
+			return nil, false
+		}
+		capabilitiesJSON = capabilities
+	}
+	return &runtimePoolInfo{Pool: pool, Labels: labelsJSON, Capabilities: capabilitiesJSON}, true
+}
+
+// jsonbSemanticallyEqual compares two JSON documents by decoded value, so
+// formatting or key-order drift between the daemon's encoding and the stored
+// jsonb round-trip does not read as a change.
+func jsonbSemanticallyEqual(a, b []byte) bool {
+	var da, db any
+	if err := json.Unmarshal(a, &da); err != nil {
+		da = nil
+	}
+	if err := json.Unmarshal(b, &db); err != nil {
+		db = nil
+	}
+	return reflect.DeepEqual(da, db)
+}
+
+// runtimePoolInfoDiffers reports whether the advertised triple differs from
+// the runtime row's stored values.
+func runtimePoolInfoDiffers(rt db.AgentRuntime, info *runtimePoolInfo) bool {
+	return rt.Pool != info.Pool ||
+		!jsonbSemanticallyEqual(rt.Labels, info.Labels) ||
+		!jsonbSemanticallyEqual(rt.Capabilities, info.Capabilities)
 }
 
 type daemonWorkspaceReposResponse struct {
@@ -387,6 +454,20 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// W2 pool-scheduling triple. A daemon that does not advertise it gets
+	// the column defaults ('default' / '{}' / '{}'); a daemon that does
+	// advertise it but sends a malformed capabilities document is rejected —
+	// silently storing garbage would poison the pool matcher later.
+	poolInfo, poolInfoOK := normalizePoolInfo(req.Pool, req.Labels, req.Capabilities)
+	if strings.TrimSpace(req.Pool) != "" && !poolInfoOK {
+		writeError(w, http.StatusBadRequest, "invalid capabilities document")
+		return
+	}
+	pool, labels, capabilities := "default", []byte("{}"), []byte("{}")
+	if poolInfo != nil {
+		pool, labels, capabilities = poolInfo.Pool, poolInfo.Labels, poolInfo.Capabilities
+	}
+
 	resp := make([]AgentRuntimeResponse, 0, len(req.Runtimes))
 	for _, runtime := range req.Runtimes {
 		provider := normalizeProvider(runtime.Type)
@@ -443,16 +524,19 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 			provider = profile.ProtocolFamily
 
 			prow, err := h.Queries.UpsertAgentRuntimeWithProfile(r.Context(), db.UpsertAgentRuntimeWithProfileParams{
-				WorkspaceID: wsUUID,
-				DaemonID:    strToText(req.DaemonID),
-				Name:        name,
-				RuntimeMode: "local",
-				Provider:    provider,
-				Status:      status,
-				DeviceInfo:  deviceInfo,
-				Metadata:    metadata,
-				OwnerID:     ownerID,
-				ProfileID:   profileUUID,
+				WorkspaceID:  wsUUID,
+				DaemonID:     strToText(req.DaemonID),
+				Name:         name,
+				RuntimeMode:  "local",
+				Provider:     provider,
+				Status:       status,
+				DeviceInfo:   deviceInfo,
+				Metadata:     metadata,
+				OwnerID:      ownerID,
+				ProfileID:    profileUUID,
+				Pool:         pool,
+				Labels:       labels,
+				Capabilities: capabilities,
 			})
 			if err != nil {
 				obsmetrics.RecordEvent(h.Analytics, h.Metrics, analytics.RuntimeFailed(
@@ -489,15 +573,18 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			row, err := h.Queries.UpsertAgentRuntime(r.Context(), db.UpsertAgentRuntimeParams{
-				WorkspaceID: wsUUID,
-				DaemonID:    strToText(req.DaemonID),
-				Name:        name,
-				RuntimeMode: "local",
-				Provider:    provider,
-				Status:      status,
-				DeviceInfo:  deviceInfo,
-				Metadata:    metadata,
-				OwnerID:     ownerID,
+				WorkspaceID:  wsUUID,
+				DaemonID:     strToText(req.DaemonID),
+				Name:         name,
+				RuntimeMode:  "local",
+				Provider:     provider,
+				Status:       status,
+				DeviceInfo:   deviceInfo,
+				Metadata:     metadata,
+				OwnerID:      ownerID,
+				Pool:         pool,
+				Labels:       labels,
+				Capabilities: capabilities,
 			})
 			if err != nil {
 				obsmetrics.RecordEvent(h.Analytics, h.Metrics, analytics.RuntimeFailed(
@@ -618,16 +705,19 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 			"command_name":                       commandName,
 		})
 		prow, err := h.Queries.UpsertAgentRuntimeWithProfile(r.Context(), db.UpsertAgentRuntimeWithProfileParams{
-			WorkspaceID: wsUUID,
-			DaemonID:    strToText(req.DaemonID),
-			Name:        name,
-			RuntimeMode: "local",
-			Provider:    profile.ProtocolFamily,
-			Status:      "offline",
-			DeviceInfo:  deviceInfo,
-			Metadata:    metadata,
-			OwnerID:     ownerID,
-			ProfileID:   profileUUID,
+			WorkspaceID:  wsUUID,
+			DaemonID:     strToText(req.DaemonID),
+			Name:         name,
+			RuntimeMode:  "local",
+			Provider:     profile.ProtocolFamily,
+			Status:       "offline",
+			DeviceInfo:   deviceInfo,
+			Metadata:     metadata,
+			OwnerID:      ownerID,
+			ProfileID:    profileUUID,
+			Pool:         pool,
+			Labels:       labels,
+			Capabilities: capabilities,
 		})
 		if err != nil {
 			slog.Warn("failed to record runtime profile registration failure",
@@ -823,6 +913,14 @@ func (h *Handler) DaemonDeregister(w http.ResponseWriter, r *http.Request) {
 type DaemonHeartbeatRequest struct {
 	RuntimeID           string `json:"runtime_id"`
 	SupportsBatchImport bool   `json:"supports_batch_import,omitempty"`
+	// Pool/Labels/Capabilities are the optional W2 pool-scheduling triple.
+	// Old daemons omit them (no pool-info write is attempted); old servers
+	// ignore the unknown keys. The server only writes when the advertised
+	// values differ from the stored row, so an unchanged heartbeat costs
+	// zero extra DB writes.
+	Pool         string            `json:"pool,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Capabilities json.RawMessage   `json:"capabilities,omitempty"`
 }
 
 // heartbeatHasPendingTimeout bounds the cheap HasPending probe on the
@@ -953,7 +1051,16 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	authMs = time.Since(start).Milliseconds()
 
-	ack, m, err := h.processHeartbeat(r.Context(), rt, req.SupportsBatchImport)
+	poolInfo, poolInfoOK := normalizePoolInfo(req.Pool, req.Labels, req.Capabilities)
+	if strings.TrimSpace(req.Pool) != "" && !poolInfoOK {
+		// A malformed capabilities document must not fail the heartbeat —
+		// liveness is the critical signal. Skip the pool-info write instead.
+		slog.Warn("daemon heartbeat: ignoring malformed capabilities document",
+			"runtime_id", req.RuntimeID)
+		poolInfo = nil
+	}
+
+	ack, m, err := h.processHeartbeat(r.Context(), rt, req.SupportsBatchImport, poolInfo)
 	updateMs = m.UpdateMs
 	probeModelMs = m.ProbeModelMs
 	popModelMs = m.PopModelMs
@@ -1007,8 +1114,8 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 // and tells the daemon to drop the stale runtime and re-register. Other DB
 // errors still propagate as errors so they keep their existing Warn logging
 // and the daemon does not mistake a hiccup for a deletion.
-func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws.ClientIdentity, runtimeID string, supportsBatchImport bool) (*protocol.DaemonHeartbeatAckPayload, error) {
-	runtimeUUID, err := util.ParseUUID(runtimeID)
+func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws.ClientIdentity, payload protocol.DaemonHeartbeatRequestPayload) (*protocol.DaemonHeartbeatAckPayload, error) {
+	runtimeUUID, err := util.ParseUUID(payload.RuntimeID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid runtime_id: %w", err)
 	}
@@ -1016,7 +1123,7 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 	if err != nil {
 		if isNotFound(err) {
 			return &protocol.DaemonHeartbeatAckPayload{
-				RuntimeID:   runtimeID,
+				RuntimeID:   payload.RuntimeID,
 				Status:      protocol.HeartbeatStatusRuntimeGone,
 				RuntimeGone: true,
 			}, nil
@@ -1026,7 +1133,15 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 	if !identity.AllowsWorkspace(uuidToString(rt.WorkspaceID)) {
 		return nil, fmt.Errorf("runtime not in connection workspace")
 	}
-	ack, _, err := h.processHeartbeat(ctx, rt, supportsBatchImport)
+	poolInfo, poolInfoOK := normalizePoolInfo(payload.Pool, payload.Labels, payload.Capabilities)
+	if strings.TrimSpace(payload.Pool) != "" && !poolInfoOK {
+		// Same policy as the HTTP path: a malformed capabilities document
+		// must not fail the heartbeat; skip the pool-info write.
+		slog.Warn("daemon ws heartbeat: ignoring malformed capabilities document",
+			"runtime_id", payload.RuntimeID)
+		poolInfo = nil
+	}
+	ack, _, err := h.processHeartbeat(ctx, rt, payload.SupportsBatchImport, poolInfo)
 	return ack, err
 }
 
@@ -1087,7 +1202,14 @@ type heartbeatMetrics struct {
 // the WebSocket daemon:heartbeat path: records liveness and pulls any pending
 // actions queued for the runtime. Auth and request decoding live in the
 // caller because they differ between transports.
-func (h *Handler) processHeartbeat(ctx context.Context, rt db.AgentRuntime, supportsBatchImport bool) (*protocol.DaemonHeartbeatAckPayload, heartbeatMetrics, error) {
+//
+// poolInfo is the daemon-advertised W2 pool-scheduling triple, nil when the
+// daemon did not advertise one (pre-W2 daemon). It is written only when it
+// differs from the stored row, via a single immediate UPDATE — deliberately
+// outside recordHeartbeat and its HeartbeatScheduler throttle, which keep
+// their exact pre-W2 behavior (an unchanged heartbeat adds zero DB writes,
+// and the slow-log stage attribution is untouched).
+func (h *Handler) processHeartbeat(ctx context.Context, rt db.AgentRuntime, supportsBatchImport bool, poolInfo *runtimePoolInfo) (*protocol.DaemonHeartbeatAckPayload, heartbeatMetrics, error) {
 	var m heartbeatMetrics
 	runtimeID := uuidToString(rt.ID)
 
@@ -1097,6 +1219,22 @@ func (h *Handler) processHeartbeat(ctx context.Context, rt db.AgentRuntime, supp
 		return nil, m, err
 	}
 	m.UpdateMs = time.Since(updateStart).Milliseconds()
+
+	if poolInfo != nil && runtimePoolInfoDiffers(rt, poolInfo) {
+		if _, err := h.Queries.UpdateAgentRuntimePoolInfo(ctx, db.UpdateAgentRuntimePoolInfoParams{
+			ID:           rt.ID,
+			Pool:         poolInfo.Pool,
+			Labels:       poolInfo.Labels,
+			Capabilities: poolInfo.Capabilities,
+		}); err != nil {
+			// Non-fatal: liveness was already recorded above, and the next
+			// beat re-attempts the write while the values still differ.
+			slog.Warn("daemon heartbeat: pool info update failed",
+				"runtime_id", runtimeID, "error", err)
+		} else {
+			slog.Debug("daemon heartbeat: pool info updated", "runtime_id", runtimeID, "pool", poolInfo.Pool)
+		}
+	}
 
 	slog.Debug("daemon heartbeat", "runtime_id", runtimeID)
 
@@ -1477,7 +1615,15 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claimed, err := h.TaskService.ClaimTasksForRuntimes(r.Context(), authorized, maxTasks)
+	// W6: same capability gate as the per-runtime claim — only a daemon that
+	// negotiated pool-sched-v1 gets pool tasks in its batch. The WS RPC path
+	// replays the connection's X-Client-Capabilities onto this request, so
+	// both transports negotiate identically.
+	batchCtx := r.Context()
+	if requestHasDaemonCapability(r, protocol.DaemonCapabilityPoolSchedV1) {
+		batchCtx = service.WithPoolSchedEnabled(batchCtx)
+	}
+	claimed, err := h.TaskService.ClaimTasksForRuntimes(batchCtx, authorized, maxTasks)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to claim tasks: "+err.Error())
 		return
@@ -1586,6 +1732,14 @@ type claimBuildFailure struct {
 func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQueue, runtime db.AgentRuntime, runtimeID, runtimeWorkspaceID string) (resp AgentTaskResponse, deliveredCommentIDs []pgtype.UUID, agentSkillCount, builtinSkillCount int, failure *claimBuildFailure) {
 	// Build response with fresh agent data (name + skills + custom_env + custom_args).
 	resp = taskToResponse(*task, runtimeWorkspaceID)
+	// W4 (MULTICA_LEASE_V2): surface the execution lease stamped at claim
+	// time. The field's presence is the negotiation signal — flag-off claims
+	// never write the column, so the field stays absent and the daemon keeps
+	// the legacy no-renewal behavior.
+	if task.LeaseExpiresAt.Valid {
+		leaseExpiresAt := task.LeaseExpiresAt.Time.UTC().Format(time.RFC3339Nano)
+		resp.LeaseExpiresAt = &leaseExpiresAt
+	}
 	supportsCoalescedComments := requestHasDaemonCapability(r, protocol.DaemonCapabilityCoalescedCommentsV1)
 	// Empty-but-non-nil so pgx persists '{}' rather than NULL for tasks without
 	// comment input. Comment tasks replace this with the ids actually embedded
@@ -2397,7 +2551,18 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	authMs = time.Since(start).Milliseconds()
 
 	claimStart := time.Now()
-	task, err := h.TaskService.ClaimTaskForRuntime(r.Context(), parseUUID(runtimeID))
+	// W6: route pool tasks to this daemon only when it negotiated
+	// pool-sched-v1. The header (captured on the WS connection and replayed
+	// by daemon_rpc.go) is the same source of truth the other capability
+	// gates below use; an absent token means an older daemon, which keeps the
+	// legacy static-binding claim path byte-for-byte.
+	claimCtx := r.Context()
+	if requestHasDaemonCapability(r, protocol.DaemonCapabilityPoolSchedV1) {
+		claimCtx = service.WithPoolSchedEnabled(claimCtx)
+	}
+	// W7: claims flow through the TaskScheduler seam; the default adapter
+	// delegates to TaskService.ClaimTaskForRuntime unchanged.
+	task, err := h.scheduler().Claim(claimCtx, service.ClaimRequest{RuntimeID: parseUUID(runtimeID)})
 	claimMs = time.Since(claimStart).Milliseconds()
 	if err != nil {
 		outcome = "error_claim"
@@ -2662,6 +2827,80 @@ func (h *Handler) ExtendTaskPrepareLease(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, taskToResponse(*updated, taskWorkspaceID))
+}
+
+// ExtendTaskLeaseRequest is the body of POST /api/daemon/tasks/{id}/lease/extend.
+// RuntimeID names the lease owner the caller claims to be; the SQL rechecks it
+// against lease_owner_runtime_id, so a wrong id can never extend a lease.
+type ExtendTaskLeaseRequest struct {
+	RuntimeID string `json:"runtime_id"`
+}
+
+// ExtendTaskLeaseResponse carries the new lease expiry so the daemon can
+// reschedule its next renewal without a second read.
+type ExtendTaskLeaseResponse struct {
+	TaskID         string `json:"task_id"`
+	LeaseExpiresAt string `json:"lease_expires_at"`
+}
+
+// ExtendTaskLease renews the W4 execution lease (MULTICA_LEASE_V2). Mounted
+// unconditionally so old/new binaries share one route table, but returns 404
+// while the flag is off — flag-off deployments are byte-identical to a server
+// that predates the route, and the daemon's renewal loop treats 404 as
+// "stop renewing" either way.
+//
+// Error semantics follow the prepare-lease endpoint: unknown task/runtime or
+// cross-workspace access → 404; a caller that is not the lease owner, or a
+// task that already reached a terminal state → 409 (the daemon stops
+// renewing); unexpected DB errors → 500 so the daemon retries next tick.
+func (h *Handler) ExtendTaskLease(w http.ResponseWriter, r *http.Request) {
+	if !service.LeaseV2Enabled() {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+
+	var req ExtendTaskLeaseRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.RuntimeID) == "" {
+		writeError(w, http.StatusBadRequest, "runtime_id is required")
+		return
+	}
+
+	runtime, ok := h.requireDaemonRuntimeAccess(w, r, req.RuntimeID)
+	if !ok {
+		return
+	}
+	task, taskWorkspaceID, ok := h.requireDaemonTaskAccessWithWorkspace(w, r, taskID)
+	if !ok {
+		return
+	}
+	if taskWorkspaceID != uuidToString(runtime.WorkspaceID) || uuidToString(task.RuntimeID) != req.RuntimeID {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+
+	updated, err := h.TaskService.ExtendTaskLease(r.Context(), task.ID, runtime.ID)
+	if err != nil {
+		if isNotFound(err) {
+			// Not the lease owner, or the task is already terminal. Both are
+			// permanent for this claim generation — the daemon must stop
+			// renewing (brain-split guard), not retry.
+			writeError(w, http.StatusConflict, "lease not held or task already finalized")
+			return
+		}
+		slog.Warn("extend task lease failed", "task_id", taskID, "runtime_id", req.RuntimeID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to extend task lease")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, ExtendTaskLeaseResponse{
+		TaskID:         uuidToString(updated.ID),
+		LeaseExpiresAt: updated.LeaseExpiresAt.Time.UTC().Format(time.RFC3339Nano),
+	})
 }
 
 // StartTask marks a dispatched task as running.

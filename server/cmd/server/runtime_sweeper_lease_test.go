@@ -221,7 +221,7 @@ func TestLeaseReapedTaskRejectsZombieCallbacks(t *testing.T) {
 
 	// Late completion is an idempotent no-op: the task stays failed with its
 	// lease_expired reason, and no error propagates to the daemon.
-	if _, err := taskSvc.CompleteTask(ctx, parseUUID(taskID), []byte(`{"output":"late"}`), "", "", "", false, ""); err != nil {
+	if _, err := taskSvc.CompleteTask(ctx, parseUUID(taskID), []byte(`{"output":"late"}`), "", ""); err != nil {
 		t.Fatalf("zombie CompleteTask returned error: %v", err)
 	}
 	var status, reason string

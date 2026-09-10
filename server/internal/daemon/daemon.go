@@ -55,6 +55,12 @@ const (
 var (
 	taskPrepareLeaseRefresh = 15 * time.Second
 	taskPrepareLeaseTimeout = 10 * time.Second
+	// W4 (MULTICA_LEASE_V2): execution-lease renewal cadence. The server-side
+	// lease TTL is 120s, so renewing every 30s tolerates three consecutive
+	// lost renewals before the sweeper may reap the task. Vars (not consts)
+	// so tests can shrink the cadence, mirroring the prepare-lease pair.
+	taskLeaseRefresh = 30 * time.Second
+	taskLeaseTimeout = 10 * time.Second
 )
 
 func taskScopedAuthToken(task Task) (string, error) {
@@ -160,6 +166,12 @@ type Daemon struct {
 	repoCache  repoCacheBackend
 	skillCache *SkillBundleCache
 	logger     *slog.Logger
+
+	// poolInfo is the pool/labels/capabilities triple reported at register
+	// and heartbeat time (W2). Computed once in New: the capabilities
+	// document embeds probed tool versions, and re-probing on every 15s
+	// beat would spawn processes for no observable gain.
+	poolInfo *RuntimePoolInfo
 
 	mu           sync.Mutex
 	workspaces   map[string]*workspaceState
@@ -297,6 +309,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		repoCache:                 repocache.New(cacheRoot, logger),
 		skillCache:                NewSkillBundleCache(skillCacheRoot),
 		logger:                    logger,
+		poolInfo:                  NewRuntimePoolInfo(cfg),
 		workspaces:                make(map[string]*workspaceState),
 		runtimeIndex:              make(map[string]Runtime),
 		profileLaunchSpecs:        make(map[string]profileLaunchSpec),
@@ -1175,6 +1188,13 @@ func (d *Daemon) registerRuntimesForWorkspace(ctx context.Context, workspaceID s
 		"launched_by":       d.cfg.LaunchedBy,
 		"runtimes":          runtimes,
 		"failed_profiles":   failedProfiles,
+	}
+	// W2 pool-scheduling triple. Old servers ignore the unknown JSON keys
+	// (standard decoder behavior), so advertising them is downgrade-safe.
+	if d.poolInfo != nil {
+		req["pool"] = d.poolInfo.Pool
+		req["labels"] = d.poolInfo.Labels
+		req["capabilities"] = d.poolInfo.Capabilities
 	}
 
 	resp, err := d.client.Register(ctx, req)
@@ -2209,7 +2229,7 @@ func (d *Daemon) runHeartbeatTick(ctx context.Context, rid string) bool {
 		return false
 	}
 	d.logger.Debug("heartbeat: HTTP tick", "runtime_id", rid)
-	resp, err := d.client.SendHeartbeat(ctx, rid)
+	resp, err := d.client.SendHeartbeat(ctx, rid, d.poolInfo)
 	if err != nil {
 		if ctx.Err() == nil {
 			if isRuntimeNotFoundError(err) {
@@ -3078,6 +3098,17 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 		"reuse_workdir", task.PriorWorkDir != "",
 	)
 
+	// W4 (MULTICA_LEASE_V2): the claim response carrying lease_expires_at is
+	// the server's negotiation signal — renew the execution lease for the
+	// whole dispatched→running lifetime, including any local_directory
+	// path-lock wait below (the sweeper's lease branch can reap an unrenewed
+	// task even while this daemon is alive). No field = flag-off server =
+	// legacy timeout-only behavior, no renewal loop.
+	if taskLeaseRenewalArmed(task) {
+		stopTaskLease := d.startTaskLeaseExtender(ctx, task, taskLog)
+		defer stopTaskLease()
+	}
+
 	// If the task targets a project_resource of type local_directory that
 	// is pinned to this daemon, acquire the path mutex before runner.run
 	// so the server-side state machine is dispatched →
@@ -3609,6 +3640,61 @@ func skillBundleResolveTimeout(sizeBytes int64) time.Duration {
 		return skillBundleResolveMaxTimeout
 	}
 	return scaled
+}
+
+// taskLeaseRenewalArmed is the daemon half of the W4 lease negotiation: the
+// claim response carries lease_expires_at only when the server armed the
+// execution lease (MULTICA_LEASE_V2). Absent field = flag-off or legacy
+// server, and the daemon must not start a renewal loop.
+func taskLeaseRenewalArmed(task Task) bool {
+	return task.LeaseExpiresAt != ""
+}
+
+// startTaskLeaseExtender renews the W4 execution lease for the task's whole
+// dispatched→running lifetime. Started by handleTask only when the claim
+// response carried lease_expires_at (the server↔daemon negotiation signal),
+// and stopped when the task leaves this daemon's hands. The first renewal
+// fires immediately: a lease may have lapsed during a long local_directory
+// path-lock wait before runTask, and the sweeper's lease branch must not reap
+// the task in the window before the first tick.
+//
+// A 404/409 answer means the server permanently refused this claim generation
+// (flag off, task reaped, or lease owned by a newer claim) — the loop stops
+// instead of renewing forever. Transient errors are logged and retried at the
+// next tick; the lease TTL absorbs a few losses.
+func (d *Daemon) startTaskLeaseExtender(ctx context.Context, task Task, taskLog *slog.Logger) func() {
+	leaseCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(taskLeaseRefresh)
+		defer ticker.Stop()
+		for {
+			reqCtx, reqCancel := context.WithTimeout(leaseCtx, taskLeaseTimeout)
+			err := d.client.ExtendTaskLease(reqCtx, task.ID, task.RuntimeID)
+			reqCancel()
+			if err != nil {
+				if isTaskLeaseRenewalRejected(err) {
+					taskLog.Warn("task lease renewal rejected by server; stopping renewals", "error", err)
+					return
+				}
+				taskLog.Warn("extend task lease failed", "error", err)
+			}
+			select {
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
 }
 
 func (d *Daemon) startTaskPrepareLeaseExtender(ctx context.Context, task Task, taskLog *slog.Logger) func() {
