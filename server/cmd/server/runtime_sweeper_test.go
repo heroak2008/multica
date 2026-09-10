@@ -30,6 +30,22 @@ func setupSweeperTestFixture(t *testing.T, taskStatus string) (string, string, s
 		t.Fatalf("failed to find test agent: %v", err)
 	}
 
+	// Earlier package tests can strand queued/dispatched work on this SHARED
+	// agent (e.g. an autopilot dispatch whose run row was deleted, leaving the
+	// task behind via ON DELETE SET NULL). Such a row would both steal the
+	// claim in TestLeaseSweepRetryChildClaimable and keep the agent "working"
+	// in the status-reconcile assertions, so retire anything that predates
+	// this test before seeding its own task. Only non-terminal rows on this
+	// agent are touched, and every row here belongs to an already-finished
+	// test whose own assertions are done.
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent_task_queue
+		SET status = 'cancelled', completed_at = now()
+		WHERE agent_id = $1 AND status IN ('queued', 'dispatched')
+	`, agentID); err != nil {
+		t.Fatalf("failed to retire stranded tasks: %v", err)
+	}
+
 	// Create an issue assigned to the agent
 	var issueID string
 	err = testPool.QueryRow(ctx, `
