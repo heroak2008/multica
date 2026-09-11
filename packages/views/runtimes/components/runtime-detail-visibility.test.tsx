@@ -86,6 +86,20 @@ vi.mock("@multica/core/runtimes", () => ({
     isPending: false,
     mutateAsync: (...args: unknown[]) => mockDeleteRuntimeProfile(...args),
   }),
+  // PoolSection helpers (runtime pool scheduling): pure label/format
+  // helpers over the runtime row — stubbed minimal so the detail view
+  // renders without dragging pool internals into these tests.
+  DEFAULT_RUNTIME_POOL: "default",
+  RUNTIME_KIND_CLI: "cli",
+  RUNTIME_KIND_REST_AGENT: "rest_agent",
+  RUNTIME_KIND_SERVER: "server",
+  runtimeActionEntries: () => [],
+  runtimeBusinessLabelEntries: () => [],
+  runtimeKindOrDefault: () => "cli",
+  runtimeLabelEntries: () => [],
+  runtimeOccupancy: () => ({ active: 0, max: 2 }),
+  runtimePoolOrDefault: () => "default",
+  runtimeToolEntries: () => [],
 }));
 
 vi.mock("@multica/core/agents", () => ({
@@ -116,6 +130,12 @@ vi.mock("@multica/core/runtimes/mutations", () => ({
     isPending: false,
     mutateAsync: vi.fn(),
   }),
+  // PoolSection (runtime pool scheduling) renders inside the detail view and
+  // drains / relabels a runtime through these; no-ops are enough — the
+  // visibility tests never interact with the pool controls.
+  useDrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
+  useUndrainRuntime: () => ({ mutate: vi.fn(), isPending: false }),
+  useUpdateRuntimeBusinessLabels: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 // Stubbing ProviderLogo / UsageSection / UpdateSection avoids dragging in
