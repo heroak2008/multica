@@ -305,8 +305,13 @@ func TestValidateLocalPath(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for symlink pointing at $HOME")
 		}
-		if !strings.Contains(err.Error(), "user's home directory") {
-			t.Errorf("error %q did not flag the home-dir reason", err.Error())
+		// Which reason fires depends on $HOME: a normal user's home trips
+		// the home-dir rule, but a root daemon's $HOME=/root is ALSO in
+		// the system-root blacklist and that entry is checked first. Both
+		// mean the symlink was correctly refused — assert either.
+		msg := err.Error()
+		if !strings.Contains(msg, "user's home directory") && !strings.Contains(msg, "protected system root") {
+			t.Errorf("error %q did not flag the home-dir or system-root reason", msg)
 		}
 	})
 

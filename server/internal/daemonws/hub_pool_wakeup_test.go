@@ -43,6 +43,24 @@ func newPoolWakeupFixture(t *testing.T, identities ...ClientIdentity) *poolWakeu
 		f.conns = append(f.conns, conn)
 		t.Cleanup(func() { conn.Close() })
 	}
+
+	// Dial returns once the 101 handshake completes, but the server-side
+	// handler may not have registered the client yet — until it does, the
+	// notify paths see empty runtime/pool indexes and silently deliver
+	// nothing, which surfaces as a read timeout instead of a delivery
+	// assertion (same race hub_test.go guards against). Wait for every
+	// identity's runtimes to be registered before handing control back.
+	deadline := time.Now().Add(2 * time.Second)
+	for i := range identities {
+		for _, id := range identities[i].RuntimeIDs {
+			for f.hub.RuntimeConnectionCount(id) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatalf("connection %d (runtime %s) was not registered", i, id)
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}
 	return f
 }
 
